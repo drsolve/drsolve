@@ -4,6 +4,7 @@
 
 ## Contents
 
+- [0.6.3](#v063)
 - [0.6.2](#v062)
 - [0.6.1](#v061)
 - [0.6.0](#v060)
@@ -12,6 +13,12 @@
 - [0.3.x](#v03)
 - [0.2.x](#v02)
 - [0.1.x and 0.0.x](#early)
+
+<a id="v063"></a>
+## 0.6.3
+
+- Use structural-grid interpolation to build the Dixon polynomial by default for eligible single-parameter prime-field systems with four or more equations. Choose `--step1 grid` explicitly or use `--step1 0` for minor expansion.
+- Estimate grid construction in `--comp`. Detailed reports (`-v 2` or higher) include the node count and a separate bound for fast interpolation.
 
 <a id="v062"></a>
 ## 0.6.2

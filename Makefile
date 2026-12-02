@@ -170,6 +170,7 @@ MATH_SOURCES = $(SRC_DIR)/dixon/dixon_complexity.c \
                $(SRC_DIR)/dixon/dixon_exterior.c \
                $(SRC_DIR)/dixon/dixon_recursive.c \
                $(SRC_DIR)/dixon/dixon_flint.c \
+               $(SRC_DIR)/dixon/dixon_grid.c \
                $(SRC_DIR)/dixon/dixon_interface_flint.c \
                $(SRC_DIR)/dixon/unified_dixon.c \
                $(SRC_DIR)/test/dixon/dixon_test.c \
@@ -1148,6 +1149,14 @@ test-mq-fq: $(BUILD_DIR)/mq_fq_test
 
 $(BUILD_DIR)/mq_fq_test: $(SRC_DIR)/test/mq/mq_fq_test.c $(SRC_DIR)/test/mq/mq_gf2n_test.c $(SRC_DIR)/dixon/dixon_flint.c $(wildcard $(SRC_DIR)/dixon/dixon_fq*.h) $(SRC_DIR)/mq_fq_coeffs.h $(DIXON_SHARED_LIB)
 	$(CC) $(ALL_CFLAGS) -UNDEBUG -o $@ $(SRC_DIR)/test/mq/mq_fq_test.c -L. -ldrsolve $(FLINT_LIBS) $(SYSTEM_LIBS) $(LDFLAGS) $(RPATH_FLAGS)
+
+.PHONY: test-dixon-grid
+test-dixon-grid: $(BUILD_DIR)/dixon_grid_test $(DIXON_TARGET)
+	OMP_NUM_THREADS=2 ./$(BUILD_DIR)/dixon_grid_test
+	python3 $(SRC_DIR)/test/cli/dixon_grid_cli_test.py ./$(DIXON_TARGET)
+
+$(BUILD_DIR)/dixon_grid_test: $(SRC_DIR)/test/dixon/dixon_grid_test.c $(SRC_DIR)/dixon/dixon_grid.h $(DIXON_SHARED_LIB)
+	$(CC) $(ALL_CFLAGS) -UNDEBUG -o $@ $< -L. -ldrsolve $(FLINT_LIBS) $(SYSTEM_LIBS) $(LDFLAGS) $(RPATH_FLAGS)
 
 .PHONY: test-dixon-pipeline
 test-dixon-pipeline: $(BUILD_DIR)/dixon_pipeline_test

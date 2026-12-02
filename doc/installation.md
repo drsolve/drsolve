@@ -5,7 +5,7 @@
 ## Dependencies
 
 - A C11 compiler and GNU Make; GCC is commonly used on Linux, Clang on macOS.
-- FLINT, preferably version 3.6.0, with GMP and MPFR.
+- FLINT, preferably version 3.6.0 or later, with GMP and MPFR.
 - The required PML subset is bundled; no separate PML installation is needed.
 - OpenMP enables supported parallel stages. Builds without OpenMP use serial paths.
 - SageMath is needed only for the Sage interface.

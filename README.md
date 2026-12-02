@@ -15,7 +15,7 @@ Website: <https://drsolve.github.io>
 ---
 
 ## Dependencies
-- **FLINT** (recommended version: 3.6.0)  
+- **FLINT** (recommended version: 3.6.0 or later)\
   <https://github.com/flintlib/flint>
 
 ```bash
@@ -284,18 +284,6 @@ Example:
 - For a fuller Sage reference with examples and options, see the top docstring in `drsolve_sage_interface.sage`.
 
 ---
-
-## Author
-
-Haohai Suo (<haohai.suo@mail.sdu.edu.cn>)
-
-## Paper
-
-This library implements the methods described in:
-
-> **Efficient Polynomial System Solving via Dixon Resultants: Applications to AO Primitives**
-- ePrint: <https://eprint.iacr.org/2026/1969>
-- reproduction materials: <https://github.com/drsolve/dixon_asiacrypt>
 
 ## License
 DRSolve is distributed under the GNU General Public License version 2.0 (GPL-2.0-or-later). See the file COPYING.

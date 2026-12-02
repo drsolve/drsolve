@@ -141,6 +141,32 @@ with tempfile.TemporaryDirectory() as tmp:
     rational, _ = report('[400]*3', field='0')
     assert 'Field: Q' in rational and 'sufficiently large' not in rational
 
+    # The default compact report retains its six numeric/size lines. The
+    # detailed models distinguish implemented triangular and fast transforms.
+    grid, saved_grid = report('[5]*5')
+    for text in (grid, saved_grid):
+        assert re.search(r'^Step 1 complexity \(log2\): [0-9.]+$', text, re.M)
+        assert 'structural grid' not in text.lower()
+    direct, _ = report('[5]*5', '--step1', '0')
+    grid_details, saved = report('[5]*5', '-v', '3')
+    for text in (grid_details, saved):
+        assert 'Structural grid: 8635060 nodes, 65780 mixed-row nodes per table.' in text
+        assert 'Selected Step 1 estimate: structural grid' in text
+        assert 'with fast transforms (theoretical soft-O' in text
+    def step1(text):
+        return float(re.search(r'Step 1 complexity \(log2\): ([0-9.]+)', text)[1])
+    assert step1(grid) < step1(direct) and float(total(grid)) < float(total(direct))
+    assert total(grid_details) == total(grid)
+    assert total(report('[5]*5', '--step1', 'grid')[0]) == total(grid)
+    assert 'Selected Step 1 estimate: structural grid' in report('[2]*4', '-v', '2')[0]
+    assert 'Selected Step 1 estimate: structural grid' not in report('[2]*3', '-v', '2')[0]
+    for field in ('7', '2^8', '0'):
+        rejected = report('[2]*4', '--step1', 'grid', '-v', '2', field=field)[0]
+        assert 'cached minor expansion (grid unavailable)' in rejected
+    above, _ = report('[10]*4', '-v', '2')
+    assert 'Structural grid: 24695000 nodes' in above and 'Selected Step 1 estimate: structural grid' in above
+    assert 'arbitrary-precision count' in report('[4000]*4', '-v', '2')[0]
+
     output = Path(tmp) / 'inline.dr'
     result = subprocess.run([str(binary), '-c', 'x^2+y^2+1,x*y+t,x+y+t^2',
                              'x,y', '-o', str(output)],

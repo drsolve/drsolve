@@ -1930,6 +1930,17 @@ typedef struct {
     int fq_det_method_seen;
 } dr_file_options_t;
 
+static int parse_stage_method(const char *option, const char *value, long *method)
+{
+    if (strcmp(option, "--step1") == 0 && strcmp(value, "grid") == 0) {
+        *method = DET_METHOD_GRID;
+        return 1;
+    }
+    char *end;
+    *method = strtol(value, &end, 10);
+    return end != value && *end == '\0' && *method >= 0 && *method <= 6;
+}
+
 /* Read optional settings without changing the historical .dr data format. */
 static int read_dr_file_options(const char *filename, dr_file_options_t *out)
 {
@@ -1950,7 +1961,6 @@ static int read_dr_file_options(const char *filename, dr_file_options_t *out)
             char *token = strtok_r(trim(p + 10), " \t", &saveptr);
             while (token) {
                 char *value = NULL;
-                char *endptr = NULL;
                 long parsed;
                 if (strcmp(token, "--method") == 0 ||
                     strcmp(token, "--step1") == 0 || strcmp(token, "--step4") == 0 ||
@@ -1963,10 +1973,9 @@ static int read_dr_file_options(const char *filename, dr_file_options_t *out)
                 }
                 if (strcmp(token, "--method") == 0 || strcmp(token, "--step1") == 0 ||
                     strcmp(token, "--step4") == 0) {
-                    parsed = strtol(value, &endptr, 10);
-                    if (*endptr != '\0' || parsed < 0 || parsed > 6) {
-                        fprintf(stderr, "Error: invalid %s value '%s' in '# options:'; expected 0-6.\n",
-                                token, value);
+                    if (!parse_stage_method(token, value, &parsed)) {
+                        fprintf(stderr, "Error: invalid %s value '%s' in '# options:'; expected %s.\n",
+                                token, value, strcmp(token, "--step1") == 0 ? "0-6 or grid" : "0-6");
                         free(line); fclose(fp); return 0;
                     }
                     if (strcmp(token, "--method") == 0) {
@@ -3681,14 +3690,13 @@ int drsolve_cli_main(int argc, char *argv[], const char *prog_name)
         } else if (strcmp(argv[i], "--no-step3-verify-second") == 0) {
             step3_verify_second = 0;
         } else if ((strcmp(argv[i], "--step1") == 0) && i + 1 < argc) {
-            char *endptr = NULL;
-            long val = strtol(argv[i + 1], &endptr, 10);
-            if (endptr && *endptr == '\0' && val >= 0 && val <= 6) {
+            long val;
+            if (parse_stage_method("--step1", argv[i + 1], &val)) {
                 det_method_step1 = (int)val;
                 determinant_method_explicit = 1;
             } else {
                 fprintf(stderr, "Warning: invalid --step1 value '%s', "
-                                "must be 0-6. Using default.\n", argv[i + 1]);
+                                "must be 0-6 or grid. Using default.\n", argv[i + 1]);
             }
             i++;          /* skip the value token */
         } else if ((strcmp(argv[i], "--step4") == 0) && i + 1 < argc) {

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "unified_dixon.h"
+#include "dixon_grid.h"
 #include "unified_mpoly_resultant.h"
 #include "unified_mpoly_det.h"
 #include "unified_mat_poly.h"
@@ -533,7 +534,7 @@ int unified_dixon_resultant(unified_mpoly_t out, unified_mpoly_t *polys, slong n
 {
     field_ctx_t *f = out->ctx_ptr->field_ctx;
     if (n < 0) return 0;
-    if(n==1 && out->ctx_ptr->nvars==1) {
+    if(n==1 && out->ctx_ptr->nvars==1 && dixon_global_method_step1 != DET_METHOD_GRID) {
         unified_mpoly_t pair=unified_mpoly_init(polys[0]->ctx_ptr);
         int fast=unified_mpoly_resultant_bezout_try(pair,polys[0],polys[1],0,polys[0]->ctx_ptr);
         if(fast) {
@@ -575,11 +576,17 @@ int unified_dixon_resultant(unified_mpoly_t out, unified_mpoly_t *polys, slong n
     }
     unified_mpoly_t dixon = unified_mpoly_init(ring);
     if (ok) {
-        int method = dixon_global_method_step1;
-        if (method != DET_METHOD_KRONECKER_NMOD && method != DET_METHOD_BALANCED_SPLIT)
-            method = DET_METHOD_RECURSIVE;
-        dixon_info_log("  Determinant method: %s\n", dixon_det_method_name(method));
-        compute_unified_mpoly_det_with_method(dixon, cancel, n + 1, ring, 0, method);
+        det_method_t method = dixon_grid_step1_method(polys, n, np);
+        if (method == DET_METHOD_GRID && dixon_grid_polynomial(dixon, polys, n, np)) {
+            dixon_info_log("  Determinant method: structural grid\n");
+        } else {
+            if (method == DET_METHOD_GRID)
+                dixon_info_log("  Structural grid unavailable for this input or workspace; falling back to minor expansion\n");
+            if (method != DET_METHOD_KRONECKER_NMOD && method != DET_METHOD_BALANCED_SPLIT)
+                method = DET_METHOD_RECURSIVE;
+            dixon_info_log("  Determinant method: %s\n", dixon_det_method_name(method));
+            compute_unified_mpoly_det_with_method(dixon, cancel, n + 1, ring, 0, method);
+        }
     }
     unified_mpoly_mat_clear(cancel, n + 1, n + 1);
     unified_mpoly_clear(divisor);

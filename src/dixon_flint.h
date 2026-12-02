@@ -62,7 +62,8 @@ typedef enum {
     DET_METHOD_INTERPOLATION = 2, // Interpolation method
     DET_METHOD_HUANG = 3,         // sparse interpolation method
     DET_METHOD_KRONECKER_NMOD = 4, // Bareiss fraction-free elimination on multivariate polynomials
-    DET_METHOD_BALANCED_SPLIT = 6  // Experimental top-level balanced split Laplace expansion
+    DET_METHOD_BALANCED_SPLIT = 6, // Experimental top-level balanced split Laplace expansion
+    DET_METHOD_GRID = 7            // Structural-grid construction of the Dixon polynomial
 } det_method_t;
 
 typedef enum {

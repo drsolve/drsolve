@@ -153,6 +153,11 @@ typedef struct {
     slong step4_mq_core_size;
     double step3_schur_selection_log2; /* generic candidate rank check, separate from Step 4 */
     double step4_schur_degree_bound; /* determinant degree budget of the graded core */
+    /* One-parameter structural-grid construction. Logarithms count field operations. */
+    slong step1_grid_nodes, step1_grid_row_nodes;
+    double step1_grid_nodes_log2, step1_grid_fast_log2, step1_grid_log2;
+    double step1_grid_prepare_log2, step1_grid_samples_log2, step1_grid_transform_log2;
+    int step1_grid_eligible, step1_grid_selected, step1_method_fixed;
 } dixon_complexity_report_t;
 
 // Function declarations

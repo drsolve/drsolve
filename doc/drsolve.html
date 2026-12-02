@@ -440,14 +440,14 @@ footer {
   </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:-5px;">
   <span style="background:#eee;color:#111;border:1px solid #d1d5db;padding:10px 10px;border-radius:6px;font-weight:bold;font-size:14px;margin-right:4px;">
-    <a href="#" onclick="showPage('downloads');return false;" style="text-decoration:none; color:inherit; display:inline-block;">Download v0.6.2</a>
+    <a href="#" onclick="showPage('downloads');return false;" style="text-decoration:none; color:inherit; display:inline-block;">Download v0.6.3</a>
   </span>
   <span style="width:1px;height:30px;background:#ddd;display:inline-block;margin:0 2px;"></span>
 
-  <a class="btn" href="https://github.com/drsolve/drsolve/archive/refs/tags/v0.6.2.tar.gz" style="background:#333;color:#fff;border:1px solid #333;">Source Code</a>
-  <a class="btn btn-outline" href="https://github.com/drsolve/drsolve/releases/download/v0.6.2/drsolve-0.6.2-linux-x86_64.zip">Linux Binary</a>
-  <a class="btn btn-outline" href="https://github.com/drsolve/drsolve/releases/download/v0.6.2/drsolve-0.6.2-macos26.7-arm64.zip">macOS Binary</a>
-  <a class="btn btn-outline" href="https://github.com/drsolve/drsolve/releases/download/v0.6.2/drsolve-0.6.2-windows-x86_64.zip">Windows GUI</a>
+  <a class="btn" href="https://github.com/drsolve/drsolve/archive/refs/tags/v0.6.3.tar.gz" style="background:#333;color:#fff;border:1px solid #333;">Source Code</a>
+  <a class="btn btn-outline" href="https://github.com/drsolve/drsolve/releases/download/v0.6.3/drsolve-0.6.3-linux-x86_64.zip">Linux Binary</a>
+  <a class="btn btn-outline" href="https://github.com/drsolve/drsolve/releases/download/v0.6.3/drsolve-0.6.3-macos26.7-arm64.zip">macOS Binary</a>
+  <a class="btn btn-outline" href="https://github.com/drsolve/drsolve/releases/download/v0.6.3/drsolve-0.6.3-windows-x86_64.zip">Windows GUI</a>
     </div>
 </div>
 
@@ -464,7 +464,7 @@ footer {
 
   <p>
     <strong><a href="https://github.com/flintlib/flint" target="_blank">FLINT</a></strong>
-    (recommended version: 3.6.0) —
+    (recommended version: 3.6.0 or later) —
     Core arithmetic library for modular and polynomial computations.
   </p>
 
@@ -565,7 +565,7 @@ footer {
       <li>Dixon matrix size via the Hessenberg recurrence</li>
       <li>With <code>--generic-rank-pred</code>, predict the generic Dixon matrix rank from the polynomial degrees.</li>
       <li>Resultant degree estimate</li>
-      <li>Step 1/2 and Step 4 complexity estimates for direct, HNF/interpolation, sparse, and recursive Dixon construction models</li>
+      <li>Step 1 construction and Step 4 determinant estimates. Use <code>-v 2</code> for structural-grid node counts and the fast-interpolation bound.</li>
     </ul>
 
     <p><strong>Syntax</strong></p>
@@ -584,32 +584,24 @@ footer {
     </div>
     <div class="code-block">
       <button class="copy-btn" onclick="copyPre(this)">copy</button>
-      <pre>./drsolve -c -r <span class="str">"[4]*4"</span> <span class="num">257</span></pre>
+      <pre>./drsolve -c -r <span class="str">"[5]*5"</span> <span class="num">65537</span></pre>
     </div>
 
     <p><strong>Sample console output</strong></p>
     <div class="code-block">
       <button class="copy-btn" onclick="copyPre(this)">copy</button>
       <pre>=== Complexity Analysis ===
---- Step 1/2 ---
-Step 1/2 direct multivariate cofactor expansion (naive, log2): ...
-Step 1/2 Kronecker + HNF (log2): ...
-Step 1/2 recursive block Dixon construction (Zhao/Qin surrogate, log2): ...
-Best Step 1/2 estimate: ...
-
---- Step 4 ---
-Step 4 HNF (log2, omega=2.81): ...
-Step 4 ordinary dense interpolation (log2): ...
-Best Step 4 estimate: ...
-
---- Overall ---
-Overall complexity = max(step1/2, step4) (log2): ...
-===========================</pre>
+Dixon matrix size: 2530
+Rank prediction: 1329
+Schur core size: 381
+Step 1 complexity (log2): 30.550892
+Step 4 complexity (log2): 33.549230
+Total complexity (log2): 33.549230</pre>
     </div>
 
     <h3>Custom omega</h3>
     <p>
-      The complexity formula uses a matrix-multiplication exponent ω (default: 2.3).
+      The complexity formula uses a matrix-multiplication exponent ω (default 2.81).
       Set a custom value with <code>--omega</code> (or <code>-w</code>):
     </p>
     <div class="code-block">
@@ -738,7 +730,7 @@ Overall complexity = max(step1/2, step4) (log2): ...
 ./drsolve -r --vardeg -m <span class="num">3</span> <span class="str">"[2,3]"</span> <span class="num">257</span></pre>
     </div>
     <div class="info-box">Random systems use auto-generated variable names such as <code>x0</code>, <code>x1</code>, … and write the same solution/complexity files as manual input.</div>
-    <div class="info-box"><code>--seed &lt;num&gt;</code> makes random generation reproducible across runs. This is useful for benchmarks, bug reports, and paper examples.</div>
+    <div class="info-box"><code>--seed &lt;num&gt;</code> makes random generation reproducible across runs. Use the same seed to reproduce a benchmark or bug report.</div>
     <div class="info-box"><code>--vardeg</code> treats the list as a maximum exponent for each variable. It generates one equation per variable by default; use <code>-m</code> or <code>--num-equations</code> to set the equation count. It cannot be combined with <code>-n</code> or <code>--homogeneous</code>.</div>
   </div>
 
@@ -1003,10 +995,10 @@ rat = DixonSolve(G, field_size=<span class="num">0</span>, rational_only=<span c
 <!-- ══ INSTALL ══ -->
 <div id="page-install" class="page">
   <h1>Installation</h1>
-  <p class="subtitle">DRsolve is built on FLINT and ships with the PML code it uses. FLINT 3.6.0 is the recommended version.</p>
+  <p class="subtitle">DRsolve is built on FLINT and ships with the PML code it uses. We recommend FLINT 3.6.0 or later.</p>
 
   <h2>1. Install FLINT</h2>
-  <p>Install FLINT first. The upstream repository is <a href="https://github.com/flintlib/flint" target="_blank">github.com/flintlib/flint</a>; the recommended version is <code>3.6.0</code>.</p>
+  <p>Install FLINT first. The upstream repository is <a href="https://github.com/flintlib/flint" target="_blank">github.com/flintlib/flint</a>; we recommend FLINT 3.6.0 or later.</p>
   <div class="code-block">
     <button class="copy-btn" onclick="copyPre(this)">copy</button>
     <pre>git clone https://github.com/flintlib/flint.git
@@ -1053,7 +1045,7 @@ make help</pre>
   <table>
     <tr><th>Component</th><th>Required</th><th>Version</th><th>Link</th></tr>
     <tr>
-      <td>FLINT</td><td>Yes</td><td>recommended 3.6.0</td>
+      <td>FLINT</td><td>Yes</td><td>recommended 3.6.0 or later</td>
       <td><a href="https://github.com/flintlib/flint" target="_blank">github.com/flintlib/flint</a></td>
     </tr>
     <tr>
@@ -1071,6 +1063,24 @@ make help</pre>
   <h1>Downloads</h1>
   <p class="subtitle">Source archives and binaries for each <a href="https://github.com/drsolve/drsolve/releases" target="_blank" rel="noopener noreferrer">release</a>. 
     Build instructions are on the <a href="#" onclick="showPage('install');return false;">Install</a> page.</p>
+  <!-- v0.6.3 -->
+  <div style="border:1px solid #ddd;border-radius:6px;padding:24px;margin-bottom:20px;">
+    <div style="display:flex;align-items:baseline;gap:12px;margin-bottom:4px;flex-wrap:wrap;">
+      <h2 style="margin:0;">v0.6.3</h2>
+      <span style="font-size:13px;color:#888;font-family:monospace;">2026-12-02</span>
+    </div>
+    <ul style="list-style:none;font-size:14px;color:#333;margin-bottom:20px;display:flex;flex-direction:column;gap:6px;">
+      <li>- Use structural-grid interpolation to build the Dixon polynomial by default for eligible single-parameter prime-field systems with four or more equations. Choose <code>--step1 grid</code> explicitly or use <code>--step1 0</code> for minor expansion.</li>
+      <li>- Estimate grid construction in <code>--comp</code>. Detailed reports (<code>-v 2</code> or higher) include the node count and a separate bound for fast interpolation.</li>
+    </ul>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;">
+      <a class="btn" href="https://github.com/drsolve/drsolve/archive/refs/tags/v0.6.3.tar.gz"> Source code (.tar.gz)</a>
+      <a class="btn" href="https://github.com/drsolve/drsolve/archive/refs/tags/v0.6.3.zip"> Source code (.zip)</a>
+      <a class="btn btn-outline" href="https://github.com/drsolve/drsolve/releases/download/v0.6.3/drsolve-0.6.3-linux-x86_64.zip"> Binary (.zip, Linux x86_64)</a>
+      <a class="btn btn-outline" href="https://github.com/drsolve/drsolve/releases/download/v0.6.3/drsolve-0.6.3-macos26.7-arm64.zip"> Binary (.zip, MacOS arm64)</a>
+      <a class="btn btn-outline" href="https://github.com/drsolve/drsolve/releases/download/v0.6.3/drsolve-0.6.3-windows-x86_64.zip"> Binary (.zip, Windows x86_64)</a>
+    </div>
+  </div>
   <!-- v0.6.2 -->
   <div style="border:1px solid #ddd;border-radius:6px;padding:24px;margin-bottom:20px;">
     <div style="display:flex;align-items:baseline;gap:12px;margin-bottom:4px;flex-wrap:wrap;">
@@ -1308,7 +1318,7 @@ make help</pre>
     </div>
     <ul style="list-style:none;font-size:14px;color:#333;margin-bottom:20px;display:flex;flex-direction:column;gap:6px;">
       <li>- Parallelize multi-prime CRT to accelerate resultant elimination over rational and large-prime finite fields.</li>
-      <li>- Accelerate real-root solving using `acb_fmpz_poly_real_roots` (requires FLINT 3.6.0).</li>
+      <li>- Accelerate real-root solving using `acb_fmpz_poly_real_roots` (requires FLINT 3.6.0 or later).</li>
       <li>- Add `--array-limit-k` option to adjust the limit of `gf2n_mpoly_array_mul`.</li>
     </ul>
     <div style="display:flex;gap:10px;flex-wrap:wrap;">
@@ -1456,7 +1466,6 @@ make help</pre>
       <h2 style="margin:0;">v0.3.0</h2>
       <span style="font-size:13px;color:#888;font-family:monospace;">2026-05-19</span>
     </div>
-    <p style="margin-bottom:16px;font-size:13px;color:#555;">Asiacrypt 2026 paper submission version. </p>
     <ul style="list-style:none;font-size:14px;color:#333;margin-bottom:20px;display:flex;flex-direction:column;gap:6px;">
       <li>- Integrate the stored minor expansion method from <a href="https://dl.acm.org/doi/10.1145/355694.355696">Gentleman & Johnson</a>, improving Step 1 for systems with more variables.</li>
       <li>- Support polynomial system solving and random system generation over arbitrarily large prime fields.</li>
@@ -1782,7 +1791,6 @@ make help</pre>
       <span class="badge" style="font-size:11px;background:#fff8e1;border-color:#ffe082;color:#6d4c00;">Pre-release</span>
       <span style="font-size:13px;color:#888;font-family:monospace;">2026-02-13</span>
     </div>
-    <p style="margin-bottom:16px;font-size:13px;color:#555;">CRYPTO 2026 paper submission version. </p>
     <p style="margin-bottom:16px;font-size:13px;color:#555;">A C implementation of Dixon resultants for solving polynomial systems over finite fields, built on FLINT. Provides command-line and file-based input with automated solution output.</p>
     <div style="display:flex;gap:10px;flex-wrap:wrap;">
       <a class="btn" href="https://github.com/DixonRes/DixonRes/archive/refs/tags/0.0.1.tar.gz"> Source code (.tar.gz)</a>
@@ -1793,7 +1801,7 @@ make help</pre>
 </div>
 
 <footer>
-  <span>DRSolve · <a href="https://github.com/drsolve/drsolve" target="_blank">github.com/drsolve/drsolve</a> · © 2026 Haohai Suo</span>
+  <span>DRSolve · <a href="https://github.com/drsolve/drsolve" target="_blank">github.com/drsolve/drsolve</a></span>
   <span>GNU General Public License v2.0 or later (GPLv2+)</span>
 </footer>
 

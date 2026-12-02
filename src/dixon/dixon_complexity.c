@@ -6,6 +6,7 @@
 
 #include "dixon_complexity.h"
 #include "dixon_rank_predictor.h"
+#include "dixon_grid.h"
 
 static double log2_fmpz_upper_bound(const fmpz_t x);
 static void degree_sum_fmpz(fmpz_t sum, const long *degrees, slong len);
@@ -1241,6 +1242,126 @@ cleanup:
     fmpz_clear(sigma); fmpz_clear(average);
 }
 
+/* R_k(z) is the degree histogram for k prefix-bounded variables. Summing
+ * the previous histogram and truncating at k*e gives
+ * R_k=(R_{k-1}-A_{k-1}*z^(k*e+1))/(1-z),
+ * A_{k-1}=binom(k*(e+1),k-1)/k. Consequently [z^sigma]R_m^2/(1-z)^2
+ * counts W exactly even when no native array can hold it. */
+static double large_grid_nodes_log2(const fmpz_t sigma, long maximum_degree, slong n)
+{
+    slong m = n-1;
+    fmpz *shift = flint_calloc(n, sizeof(*shift));
+    fmpz *coeff = flint_calloc(n, sizeof(*coeff));
+    fmpz_t top, term, factor, total;
+    fmpz_init(top); fmpz_init(term); fmpz_init(factor); fmpz_init(total);
+    fmpz_one(coeff);
+    for (slong k = 1; k < n; k++) {
+        fmpz_set_ui(top, maximum_degree);
+        fmpz_mul_ui(top, top, k);
+        binomial_fmpz_slong(coeff+k, top, k-1);
+        fmpz_divexact_ui(coeff+k, coeff+k, k);
+        fmpz_neg(coeff+k, coeff+k);
+        fmpz_sub_ui(shift+k, top, k-1);
+    }
+    for (slong i = 0; i < n; i++) {
+        slong a = i ? m-i+1 : m;
+        for (slong j = i; j < n; j++) {
+            fmpz_sub(top, sigma, shift+i);
+            fmpz_sub(top, top, shift+j);
+            if (fmpz_sgn(top) < 0) break;
+            slong b = j ? m-j+1 : m;
+            slong power = a+b+1;
+            fmpz_add_ui(top, top, power);
+            binomial_fmpz_slong(term, top, power);
+            fmpz_mul(factor, coeff+i, coeff+j);
+            if (i != j) fmpz_mul_2exp(factor, factor, 1);
+            fmpz_addmul(total, factor, term);
+        }
+    }
+    double log_w = log2_fmpz_upper_bound(total);
+    for (slong i = 0; i < n; i++) { fmpz_clear(shift+i); fmpz_clear(coeff+i); }
+    flint_free(shift); flint_free(coeff);
+    fmpz_clear(top); fmpz_clear(term); fmpz_clear(factor); fmpz_clear(total);
+    return log_w;
+}
+
+/* Charge the implementation and the fast lower-set algorithm separately.
+ * W counts (x,y,t) nodes; T counts nodes on one mixed row of n variables. */
+static void structural_grid_bounds(dixon_complexity_report_t *r, const long *degrees,
+                                   slong n, const fmpz_t p, const fmpz_t q, double omega)
+{
+    r->step1_grid_log2 = r->step1_grid_fast_log2 = INFINITY;
+    if (n < 2 || r->num_elim_vars != n-1 || r->num_parameter_vars != 1 ||
+        r->num_all_vars != n) return;
+    for (slong i = 0; i < n; i++)
+        if (degrees[i] < 1) return;
+
+    slong v = r->step1_var_count;
+    double log_n = log2((double)n), log_t;
+    dixon_grid_counts size;
+    if (dixon_grid_count_degrees(&size, degrees, n)) {
+        r->step1_grid_nodes = size.nodes;
+        r->step1_grid_row_nodes = size.row_nodes;
+        r->step1_grid_nodes_log2 = log2((double)size.nodes);
+        log_t = log2((double)size.row_nodes);
+        int generic = fmpz_sgn(p) < 0;
+        int prime_field = fmpz_sgn(p) > 0 && fmpz_abs_fits_ui(p) && fmpz_equal(p,q);
+        r->step1_grid_eligible = !g_field_equation_reduction &&
+            (generic || (prime_field && dixon_grid_field_fits(size.sigma, fmpz_get_ui(p))));
+
+        /* At depth k, specialize once per distinct prefix. The last variable
+         * uses Horner evaluation. Count dense input terms at each prefix. */
+        double prep = 0;
+        for (slong i = 0; i < n; i++) {
+            prep += (double)size.row_nodes * degrees[i];
+            for (slong k = 1; k < n; k++) {
+                double prefixes = log2_binomial_upper(size.sigma+k, k);
+                double terms = log2_dense_monomial_count_upper(degrees[i], n-k+1);
+                prep += exp2(prefixes + terms);
+            }
+        }
+        r->step1_grid_prepare_log2 = log_n + log2(prep);
+        r->step1_grid_samples_log2 = r->step1_grid_nodes_log2 + 3*log_n;
+        /* The two triangular passes over a length-L fibre have L*(L+1)
+         * coefficient products in total. This also bounds skipped singletons. */
+        r->step1_grid_transform_log2 = log2(2*(size.exponent_sum + v*(double)size.nodes));
+        r->step1_grid_log2 = log2_add_exp(r->step1_grid_prepare_log2,
+            log2_add_exp(r->step1_grid_samples_log2, r->step1_grid_transform_log2));
+    } else {
+        fmpz_t sigma;
+        fmpz_init(sigma);
+        degree_sum_fmpz(sigma, degrees, n);
+        fmpz_sub_ui(sigma, sigma, n-1);
+        log_t = log2_binomial_fmpz_plus_small_upper(sigma, n);
+        r->step1_grid_nodes_log2 = large_grid_nodes_log2(sigma, r->common_degree, n);
+        fmpz_clear(sigma);
+    }
+    r->step1_grid_fast_log2 = log2_add_exp(3*log_n + log_t,
+        r->step1_grid_nodes_log2 + log2_add_exp(omega*log_n, log2((double)v)));
+}
+
+/* Keep the degree-only comparison for other constructions. When the grid
+ * or its explicit minor-expansion baseline is selected, report that route
+ * even if an unrelated theoretical method has a smaller estimate. */
+static void apply_structural_grid_selection(dixon_complexity_report_t *r)
+{
+    if (g_resultant_method != RESULTANT_METHOD_DIXON || g_dixon_mq_quotient > 0) return;
+    int requested = dixon_global_method_step1;
+    if (r->step1_grid_eligible &&
+        (requested == DET_METHOD_GRID || dixon_grid_default_requested(r->num_elim_vars))) {
+        r->step1_grid_selected = 1;
+        r->step1_best_method = "structural grid";
+        r->step1_best_log2 = r->step1_grid_log2;
+    } else if (requested == DET_METHOD_RECURSIVE || requested == DET_METHOD_GRID) {
+        r->step1_best_method = requested == DET_METHOD_GRID
+            ? "cached minor expansion (grid unavailable)" : "cached minor expansion";
+        r->step1_best_log2 = r->step1_direct_mpoly_split_log2;
+        if (r->step1_mq_bounds_applicable)
+            r->step1_best_log2 = fmin(r->step1_best_log2, r->step1_mq_layered_log2);
+    } else return;
+    r->step1_method_fixed = 1;
+}
+
 static void dixon_complexity_report_from_degrees_impl(dixon_complexity_report_t *report,
                                           const long *degrees,
                                           slong num_polys,
@@ -1924,12 +2045,16 @@ static void dixon_complexity_report_from_degrees_impl(dixon_complexity_report_t 
 
     report->step1_best_log2 = select_step1_best_method(report,
                                                        &report->step1_best_method);
+    structural_grid_bounds(report, degrees, num_polys, field_characteristic, field_order, omega);
+    apply_structural_grid_selection(report);
     report->step4_log2 = select_step4_best_method(report,
                                                   &report->step4_best_method);
     report->overall_log2 =
         (report->step1_best_log2 > report->step4_log2)
         ? report->step1_best_log2
         : report->step4_log2;
+    if (report->step1_grid_selected)
+        report->overall_log2 = fmax(report->overall_log2, report->step3_rank_extraction_log2);
     if (report->step4_rank_model_applicable) {
         report->rank_adjusted_overall_log2 = report->step1_best_log2;
         if (report->step3_rank_extraction_log2 > report->rank_adjusted_overall_log2) {
@@ -2145,12 +2270,12 @@ static void dixon_complexity_write_report_body(
     int rank_view = 0;
     if (report->rank_prediction_enabled) {
         detailed = *report;
-        if (detailed.step1_mq_bounds_applicable &&
+        if (!detailed.step1_method_fixed && detailed.step1_mq_bounds_applicable &&
             detailed.step1_mq_layered_log2 < detailed.step1_best_log2) {
             detailed.step1_best_log2 = detailed.step1_mq_layered_log2;
             detailed.step1_best_method = "direct multivariate (MQ layered support bound)";
         }
-        if (detailed.step1_mq_simplex_log2 < detailed.step1_best_log2) {
+        if (!detailed.step1_method_fixed && detailed.step1_mq_simplex_log2 < detailed.step1_best_log2) {
             detailed.step1_best_log2 = detailed.step1_mq_simplex_log2;
             detailed.step1_best_method = "MQ total-degree simplex interpolation";
         }
@@ -2187,6 +2312,8 @@ static void dixon_complexity_write_report_body(
             }
         }
         detailed.overall_log2 = FLINT_MAX(detailed.step1_best_log2, detailed.step4_log2);
+        if (detailed.step1_grid_selected)
+            detailed.overall_log2 = fmax(detailed.overall_log2, detailed.step3_rank_extraction_log2);
         if (g_dixon_schur_seed && isfinite(detailed.step3_schur_selection_log2))
             detailed.overall_log2=FLINT_MAX(detailed.overall_log2,detailed.step3_schur_selection_log2);
         report = &detailed;
@@ -2292,6 +2419,27 @@ static void dixon_complexity_write_report_body(
 
     fprintf(fp, "\n--- Step 1 ---\n");
     fprintf(fp, "Cancellation matrix size: %ld x %ld\n", num_polys, num_polys);
+    if (isfinite(report->step1_grid_fast_log2)) {
+        if (report->step1_grid_nodes) {
+            fprintf(fp, "Structural grid: %ld nodes, %ld mixed-row nodes per table.\n",
+                    report->step1_grid_nodes, report->step1_grid_row_nodes);
+            if (report->step1_grid_eligible) {
+                fprintf(fp, "Step 1 structural grid (implemented arithmetic model, log2): %.6f\n",
+                        report->step1_grid_log2);
+                if (verbose_level >= 3)
+                    fprintf(fp, "  Preparation %.6f, scalar determinants %.6f, two triangular transforms %.6f (log2).\n",
+                            report->step1_grid_prepare_log2, report->step1_grid_samples_log2,
+                            report->step1_grid_transform_log2);
+            } else fprintf(fp, "  Grid backend unavailable for this field or reduction mode.\n");
+        } else {
+            fprintf(fp, "Structural grid (arbitrary-precision count, log2(W)): %.6f\n",
+                    report->step1_grid_nodes_log2);
+        }
+        fprintf(fp, "Step 1 structural grid with fast transforms (theoretical soft-O, log2): %.6f\n",
+                report->step1_grid_fast_log2);
+        if (verbose_level >= 3)
+            fprintf(fp, "  n^3*T + (n^omega + 2*n-1)*W, assuming enough distinct nodes in the working field.\n");
+    }
     fprintf(fp, "Step 1 indeterminates (2*elim + params): %ld = 2*%ld + %ld\n",
         report->step1_var_count, report->num_elim_vars, report->num_parameter_vars);
     if (verbose_level >= 3) {
@@ -2686,7 +2834,8 @@ static void dixon_complexity_write_report_body(
                 "Step 1 note: standard Dixon resultant shape expects #polys = #elim + 1; current input is %ld vs %ld + 1.\n",
                 num_polys, num_elim);
     }
-    fprintf(fp, "Best Step 1 estimate: %s (log2: %.6f)\n",
+    fprintf(fp, "%s Step 1 estimate: %s (log2: %.6f)\n",
+            report->step1_method_fixed ? "Selected" : "Best",
             report->step1_best_method ? report->step1_best_method : "unknown",
             report->step1_best_log2);
 
@@ -2892,19 +3041,30 @@ static void dixon_complexity_write_report_body(
     }
 
     fprintf(fp, "\n--- Overall ---\n");
-    fprintf(fp, "Step 1 best : %s (log2: %.6f)\n",
+    fprintf(fp, "Step 1 %s : %s (log2: %.6f)\n",
+            report->step1_method_fixed ? "selected" : "best",
             report->step1_best_method ? report->step1_best_method : "unknown",
             report->step1_best_log2);
     fprintf(fp, "Step 4 best : %s%s (log2: %.6f)\n",
             report->step4_best_method ? report->step4_best_method : "unknown",
             rank_view ? " (rank prediction)" : "",
             report->step4_log2);
-    if (g_dixon_schur_seed && isfinite(report->step3_schur_selection_log2))
+    if (report->step1_grid_selected ||
+        (g_dixon_schur_seed && isfinite(report->step3_schur_selection_log2)))
         fprintf(fp, "Overall complexity = max(step1/2, step3 selection, step4) (soft-O, log2): %.6f\n",
                 dixon_complexity_best_total_log2(report));
     else
         fprintf(fp, "Overall complexity = max(step1/2, step4) (log2): %.6f\n",
                 dixon_complexity_best_total_log2(report));
+    if (report->step1_grid_selected) {
+        double later = fmax(report->step3_rank_extraction_log2, report->step4_log2);
+        if (g_dixon_schur_seed && isfinite(report->step3_schur_selection_log2))
+            later = fmax(later, report->step3_schur_selection_log2);
+        fprintf(fp, "Full Dixon matrix rank selection budget (log2): %.6f\n",
+                report->step3_rank_extraction_log2);
+        fprintf(fp, "Overall with theoretical fast grid transforms (soft-O, log2): %.6f\n",
+                fmax(report->step1_grid_fast_log2, later));
+    }
     fprintf(fp, "\n--- Comparison: Macaulay / Groebner ---\n");
     {
         fmpz_t exact_macaulay_degree, exact_macaulay_rows;

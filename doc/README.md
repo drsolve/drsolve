@@ -1,6 +1,6 @@
-# DRSolve 0.6.0 Documentation
+# DRSolve 0.6.3 Documentation
 
-DRSolve is a C tool for polynomial elimination and system solving over the rationals, prime fields, and extension fields, built on FLINT and PML. This manual covers version 0.6.0, its main algorithms, and their practical scope.
+DRSolve is a C tool for polynomial elimination and system solving over the rationals, prime fields, and extension fields, built on FLINT and PML. This manual covers version 0.6.3, its main algorithms, and their practical scope.
 
 ## Contents
 
@@ -12,7 +12,7 @@ DRSolve is a C tool for polynomial elimination and system solving over the ratio
 | [Algorithms](algorithms.md) | Dixon stages, MQ optimizations, Schur compression, quotient algebras |
 | [Interfaces and troubleshooting](interfaces.md) | SageMath, C integration, common questions |
 | [References](references.md) | Papers, method attribution, dependencies |
-| [Changelog](changelog.md) | Version 0.6.0 and earlier releases |
+| [Changelog](changelog.md) | Version 0.6.3 and earlier releases |
 
 ## Quick start
 
@@ -32,4 +32,4 @@ Omitting elimination variables selects solving; supplying them selects eliminati
 
 Roots of an elimination polynomial are candidates, not necessarily solutions of the original system. Solving also requires back substitution and verification. Finite-field solving searches the specified field, not all its algebraic extensions. Rational mode distinguishes exact rational solutions from approximate real solutions; see the [usage guide](usage.md).
 
-[Website](https://drsolve.github.io/) · [Source](https://github.com/drsolve/drsolve) · [Research paper](https://eprint.iacr.org/2026/1969). Licensed under [GPL-2.0-or-later](../COPYING).
+[Website](https://drsolve.github.io/) · [Source](https://github.com/drsolve/drsolve). Licensed under [GPL-2.0-or-later](../COPYING).

@@ -30,7 +30,7 @@ Dixon is the default. `--macaulay` selects Macaulay; `--subres` handles two poly
 
 `--bezout-fast` / `--no-bezout-fast` controls fast finite-field pair resultants, enabled automatically for eligible inputs. Compatibility aliases are `--bivar-ntt` / `--no-bivar-ntt`. NTT or multipoint interpolation is used only when its conditions hold; otherwise computation falls back to a general path.
 
-`--quotient` (alias `--mq-quotient`) enables quotient/Bezoutian resultant construction; it is **different from `--solver quotient`**. Supported square MQ systems with at least three variables use it automatically. Explicit selection also supports general-degree systems with one parameter. Failed applicability, rank, or degree checks fall back to Dixon.
+`--quotient` (alias `--mq-quotient`) enables quotient/Bezoutian resultant construction; it is **different from `--solver quotient`**. Supported square MQ systems with at least three variables use it automatically when the default Dixon structural grid is unavailable. Explicit selection also supports general-degree systems with one parameter. Failed applicability, rank, or degree checks fall back to Dixon.
 
 `--resultant-only` skips root finding. It applies to elimination, not system solving.
 
@@ -53,6 +53,8 @@ Dixon is the default. `--macaulay` selects Macaulay; `--subres` handles two poly
 | 4 | Bareiss | Fraction-free elimination |
 | 5 | Recursive Dixon | Changes Dixon construction, rather than naming an ordinary Step 4 determinant backend |
 | 6 | Balanced Laplace expansion | Experimental |
+
+`--step1 grid` constructs the full Dixon polynomial by interpolation on a lower Cartesian grid. Dixon selects it by default for four or more equations with one remaining parameter over a word-size prime field with enough distinct nodes. Use `--step1 0` to select minor expansion, or `--step1 grid` to request the grid explicitly, including for smaller systems. For total degrees `d_i >= 1` the current disjoint-node construction needs `p > 2*sigma+1`, where `sigma = 1 + sum(d_i-1)`. An explicit grid request falls back to minor expansion for unsupported arithmetic or if the working arrays cannot be represented or allocated. Grid storage is sized from the input. Use `-v 1 --time` to see the node count and stage timings.
 
 Finite-field elimination of two variables from three equations in three variables defaults to method 5. `--fq-det-method auto|hnf|iter|interp` selects the univariate polynomial-matrix backend; interp is prime-field only.
 
@@ -99,7 +101,7 @@ Over Q, `--solve-rational-only` retains exact rational solutions. No rational so
 
 `--density` ranges from 0 to 1, defaulting to 0.5 over F_2 and 1 otherwise. Overdetermined random systems normally contain a planted solution; `--pure-random` disables planting. Random n+1 equations in n variables default to scalar consistency screening; add `-s` for solving.
 
-`--seed` fixes random input; save the actual polynomials when comparing versions or backends. `-c` / `--comp` estimates Dixon matrix sizes, degree bounds, and operation counts. `--omega` defaults to 2.81. Estimates are not runtime or memory guarantees, and this complexity mode does not support large prime fields.
+`--seed` fixes random input; save the actual polynomials when comparing versions or backends. `-c` / `--comp` estimates Dixon matrix sizes, degree bounds, and operation counts. For eligible four-equation and larger Dixon systems, the Step 1 estimate uses the structural-grid backend. `--step1 0` estimates cached minor expansion on the same input. At `-v 2` the report shows the grid size and a separate theoretical fast-transform bound. `--omega` defaults to 2.81. Estimates are not runtime or memory guarantees, and this complexity mode does not support large prime fields.
 
 ```bash
 ./drsolve -r -s "[2]*2" 257 --seed 1234

@@ -38,7 +38,7 @@ static void check_mq_layered_bounds(void)
         assert(report.step4_mq_schur_log2>=report.step4_mq_schur_formation_log2);
         assert(report.step4_mq_schur_log2>=report.step4_mq_verification_log2);
 
-        /* New diagnostics must not change the original method selection. */
+        /* The structural grid is the default from four equations onward. */
         double legacy[] = {report.step1_direct_log2, report.step1_direct_mpoly_log2,
             report.step1_direct_mpoly_split_log2, report.step1_bareiss_log2,
             report.step1_ordinary_interp_log2, report.step1_hnf_log2,
@@ -46,7 +46,12 @@ static void check_mq_layered_bounds(void)
         double best = INFINITY;
         for (unsigned i = 0; i < sizeof(legacy)/sizeof(*legacy); i++)
             if (legacy[i] < best) best = legacy[i];
-        assert(fabs(report.step1_best_log2 - best) < 1e-9);
+        if (report.step1_grid_eligible && n >= 4) {
+            assert(report.step1_grid_selected);
+            assert(report.step1_best_log2 == report.step1_grid_log2);
+        } else {
+            assert(fabs(report.step1_best_log2 - best) < 1e-9);
+        }
         assert(report.step1_mq_peak_layer >= 1 && report.step1_mq_peak_layer <= n);
         if (n == 2) assert(work == 56);
         if (n == 3) assert(work == 864);

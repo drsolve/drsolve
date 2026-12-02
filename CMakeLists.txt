@@ -612,6 +612,7 @@ set(MATH_SOURCES
   src/dixon/dixon_complexity.c
   src/dixon/dixon_recursive.c
   src/dixon/dixon_flint.c
+  src/dixon/dixon_grid.c
   src/dixon/dixon_interface_flint.c
   src/dixon/unified_dixon.c
   src/test/dixon/dixon_test.c
@@ -1256,6 +1257,9 @@ if(BUILD_TESTING)
     src/test/dixon/dixon_mq_filter_test.c)
   add_test(NAME drsolve_dixon_mq_step4 COMMAND dixon_mq_step4_test)
   set_tests_properties(drsolve_dixon_mq_step4 PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=4")
+  drsolve_add_test_program(dixon_grid_test src/test/dixon/dixon_grid_test.c)
+  add_test(NAME drsolve_dixon_grid COMMAND dixon_grid_test)
+  set_tests_properties(drsolve_dixon_grid PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=2")
   drsolve_add_test_program(dixon_pipeline_test src/test/dixon/dixon_pipeline_test.c
     src/dixon/dixon_recursive.c
     src/test/dixon/dixon_recursive_native_test.c)
@@ -1374,6 +1378,9 @@ if(BUILD_TESTING)
   target_sources(mq_dag_core_test PRIVATE $<TARGET_OBJECTS:mq_dag_backend>)
 
   if(Python3_Interpreter_FOUND)
+    add_test(NAME drsolve_dixon_grid_cli
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/src/test/cli/dixon_grid_cli_test.py
+              $<TARGET_FILE:drsolve_exe>)
     add_test(NAME drsolve_help_cli
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/src/test/cli/help_cli_test.py
               $<TARGET_FILE:drsolve_exe>)

@@ -8,6 +8,7 @@
  */
 
 #include "dixon_flint.h"
+#include "dixon_grid.h"
 #include "drsolve_memory.h"
 #include "mq_poly_mat_det.h"
 #include "inverse_block_det.h"
@@ -99,6 +100,8 @@ const char *dixon_det_method_name(det_method_t method)
             return "Bareiss";
         case DET_METHOD_BALANCED_SPLIT:
             return "balanced split Laplace (experimental)";
+        case DET_METHOD_GRID:
+            return "structural grid";
         default:
             return "default";
     }
@@ -295,6 +298,10 @@ void dixon_maybe_print_step_method_time(const char *step_label,
         return;
     }
 
+    if (method == DET_METHOD_GRID) {
+        dixon_maybe_print_parallel_step_time(step_label, cpu_elapsed, wall_elapsed);
+        return;
+    }
     show_parallel_style = dixon_method_uses_parallel_timing(method) ||
                           strcmp(step_label, "Step 4") == 0 ||
                           (strcmp(step_label, "Step 1") == 0 &&
@@ -5251,9 +5258,19 @@ static int dixon_try_mq_projection(unified_mpoly_struct *result, unified_mpoly_s
 /* A full experimental-backend polynomial is local to this call. Candidate extraction and
  * every repair border reuse it; failed verification never recomputes it. */
 static int dixon_compute_step1(unified_mpoly_struct *result, unified_mpoly_struct **matrix,
-                               const unified_mpoly_struct *polys, slong nvars, slong npars,
+                               unified_mpoly_struct *polys, slong nvars, slong npars,
                                det_method_t method, fq_mq_compact *compact)
 {
+    if (method == DET_METHOD_GRID) {
+        unified_mpoly_t inputs[nvars+1];
+        for (slong i = 0; i <= nvars; i++) inputs[i] = polys+i;
+        dr_mpoly_init(result, 2*nvars, npars, polys[0].ctx);
+        if (dixon_grid_polynomial(result, inputs, nvars, npars))
+            return 0; /* Full Dixon polynomial, so Step 3 must select the minor. */
+        dr_mpoly_clear(result);
+        dixon_info_log("  Structural grid unavailable for this input or workspace; falling back to minor expansion\n");
+        method = DET_METHOD_RECURSIVE;
+    }
     if (g_dixon_mq_step1_pencil) {
         if(dixon_try_mq_projection(result,matrix,polys,nvars,npars,method))return 1;
         mq_pencil_stats stats = {0};
@@ -7045,12 +7062,31 @@ int dixon_try_mq_quotient_resultant(unified_mpoly_struct *result,
 #include "unified_mpoly_resultant.h"
 #include "bivariate_ntt.h"
 
+/* Select the construction for this elimination, also when invoked during
+ * back substitution. A requested quotient construction takes precedence. */
+static int dixon_select_construction(unified_mpoly_struct *result, unified_mpoly_struct *polys,
+                                     slong m, slong npars, det_method_t *method)
+{
+    unified_mpoly_t inputs[m+1];
+    for (slong i = 0; i <= m; i++) {
+        dr_mpoly_normalize(polys+i);
+        inputs[i] = polys+i;
+    }
+    *method = dixon_grid_step1_method(inputs, m, npars);
+    if (*method != DET_METHOD_GRID && dixon_try_bezout_fast(result, polys, m, npars))
+        return 1;
+    if (g_dixon_mq_quotient > 0 || (*method != DET_METHOD_GRID &&
+        !g_dixon_mq_step1_pencil && !g_dixon_mq_step1_simplex))
+        return dixon_try_mq_quotient_resultant(result, polys, m, npars);
+    return 0;
+}
+
 void fq_dixon_resultant(unified_mpoly_struct *result, unified_mpoly_struct *polys, slong nvars,
                         slong npars)
 {
     cleanup_unified_workspace();
-    if(dixon_try_bezout_fast(result,polys,nvars,npars))return;
-    if(dixon_try_mq_quotient_resultant(result,polys,nvars,npars))return;
+    det_method_t step1_method;
+    if (dixon_select_construction(result, polys, nvars, npars, &step1_method)) return;
     dixon_info_log("\nStep 1: Build Dixon polynomial\n");
     clock_t step1_cpu_start = clock();
     double step1_wall_start = get_wall_time();
@@ -7068,10 +7104,6 @@ void fq_dixon_resultant(unified_mpoly_struct *result, unified_mpoly_struct *poly
     perform_fq_matrix_row_operations(&modified_M_mvpoly, &M_mvpoly, nvars, npars);
 
     unified_mpoly_struct d_poly = {0};
-    det_method_t step1_method = DET_METHOD_RECURSIVE;
-    if (dixon_global_method_step1 != -1) {
-        step1_method = dixon_global_method_step1;
-    }
     step1_method = dixon_resolve_step1_det_method(modified_M_mvpoly, nvars, npars,
                                                   step1_method, 1);
     dixon_info_log("  Determinant method: %s\n", dixon_det_method_name(step1_method));
@@ -7205,8 +7237,8 @@ void fq_dixon_resultant_with_names(unified_mpoly_struct *result, unified_mpoly_s
                                    const char *gen_name)
 {
     cleanup_unified_workspace();
-    if(dixon_try_bezout_fast(result,polys,nvars,npars))return;
-    if(dixon_try_mq_quotient_resultant(result,polys,nvars,npars))return;
+    det_method_t step1_method;
+    if (dixon_select_construction(result, polys, nvars, npars, &step1_method)) return;
     
     dixon_info_log("\nStep 1: Build Dixon polynomial\n");
     clock_t step1_cpu_start = clock();
@@ -7223,10 +7255,6 @@ void fq_dixon_resultant_with_names(unified_mpoly_struct *result, unified_mpoly_s
     perform_fq_matrix_row_operations(&modified_M_mvpoly, &M_mvpoly, nvars, npars);
 
     unified_mpoly_struct d_poly = {0};
-    det_method_t step1_method = DET_METHOD_RECURSIVE;
-    if (dixon_global_method_step1 != -1) {
-        step1_method = dixon_global_method_step1;
-    }
     step1_method = dixon_resolve_step1_det_method(modified_M_mvpoly, nvars, npars,
                                                   step1_method, 1);
     dixon_info_log("  Determinant method: %s\n", dixon_det_method_name(step1_method));

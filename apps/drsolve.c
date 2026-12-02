@@ -22,7 +22,7 @@ void drsolve_cli_print_version(void)
 {
     printf("===============================================\n");
     printf("DRSolve v%s\n", PROGRAM_VERSION);
-    printf("FLINT version: %s (Recommended: 3.6.0)\n", FLINT_VERSION);
+    printf("FLINT version: %s (Recommended: 3.6.0 or later)\n", FLINT_VERSION);
 #ifdef HAVE_PML
     printf("PML support: ENABLED\n");
 #else
@@ -67,8 +67,8 @@ void drsolve_cli_print_usage(const char *prog_name)
     printf("    %s examples/example_solve.dr -o solution.dr\n", prog_name);
     printf("OTHER OPTIONS:\n");
     printf("  --method <n>      Determinant method selection (0:Expansion, 1:HNF, 2:Interpolation, 3:Sparse, 4:Bareiss, 5:Fdixon)\n");
-    printf("  --step1, --step4  Override method <n> for specific algorithm steps\n");
-    printf("  --quotient        Use Dixon quotient / Bezoutian construction (automatic for supported MQ)\n");
+    printf("  --step1, --step4  Override the corresponding step (--step1 also accepts grid)\n");
+    printf("  --quotient        Use Dixon quotient / Bezoutian construction (automatic for supported MQ when the structural grid is unavailable)\n");
     printf("  --sift            Remove extraneous resultant factors using quotient algebra (finite fields)\n");
     printf("  --threads <num>   Set number of threads for parallel computation\n");
     printf("  --dixon           Use Dixon resultant (default)\n");
@@ -174,7 +174,8 @@ void drsolve_cli_print_full_usage(const char *prog_name)
     puts("  --subres                      Subresultant: 2 polynomials, 1 elimination var.");
     puts("  --resultant NAME              dixon|macaulay|subres (alias --resultant-method).");
     puts("  --method N                    Set Step 1/4 methods (5 selects recursive Dixon).");
-    puts("  --step1 N / --step4 N          Override the corresponding step.");
+    puts("  --step1 N|grid / --step4 N     Override the corresponding step.");
+    puts("  --step1 grid                  Structural grid (default for eligible Dixon systems of 4+ equations).");
     puts("    0 minor expansion; 1 HNF; 2 interpolation; 3 sparse interpolation;");
     puts("    4 Bareiss; 5 recursive Dixon construction; 6 balanced split Laplace");
     puts("    (experimental). Applicability depends on the step and coefficient field.");
@@ -186,7 +187,7 @@ void drsolve_cli_print_full_usage(const char *prog_name)
     puts("                                unlike --solver quotient, does not select solving.");
     puts("                                Alias: --mq-quotient.");
     puts("  --no-quotient                  Disable it (alias --no-mq-quotient).");
-    puts("  Automatic for supported prime/extension-field square MQ systems (3+ vars).");
+    puts("  Automatic for supported square MQ systems (3+ vars) when the structural grid is unavailable.");
     puts("  Explicit --quotient also supports general degrees with one parameter;");
     puts("  rejected inputs or rank/degree checks fall back to Dixon. Samples can use");
     puts("  --threads. Resultant construction has no quotient memory budget.");
