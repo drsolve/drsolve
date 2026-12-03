@@ -283,14 +283,18 @@ Example:
 - Resultants are returned as strings, so iterative elimination works naturally by feeding one `DixonRes(...)` output into the next call.
 - For a fuller Sage reference with examples and options, see the top docstring in `drsolve_sage_interface.sage`.
 
----
-Author
-Haohai Suo (haohai.suo@mail.sdu.edu.cn)
-Paper
+## Author
+
+Haohai Suo ([haohai.suo@mail.sdu.edu.cn](mailto:haohai.suo@mail.sdu.edu.cn))
+
+## Paper
+
 This library implements the methods described in:
-> **Efficient Polynomial System Solving via Dixon Resultants: Applications to AO Primitives**
-ePrint: https://eprint.iacr.org/2026/1969
-reproduction materials: https://github.com/drsolve/dixon_asiacrypt
+
+> \*\*Efficient Polynomial System Solving via Dixon Resultants: Applications to AO Primitives\*\*
+
+* ePrint: [https://eprint.iacr.org/2026/1969](https://eprint.iacr.org/2026/1969)
+* reproduction materials: [https://github.com/drsolve/dixon\_asiacrypt](https://github.com/drsolve/dixon_asiacrypt)
 
 ---
 
