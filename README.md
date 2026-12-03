@@ -282,7 +282,7 @@ Example:
 - `field_size` may be an integer prime, a string such as `"2^8"` or `"2^8: t^8+t^4+t^3+t+1"`, a Sage `GF(...)` object, or `0` for ℚ. If omitted, it is inferred from the Sage polynomial ring when possible.
 - Resultants are returned as strings, so iterative elimination works naturally by feeding one `DixonRes(...)` output into the next call.
 - For a fuller Sage reference with examples and options, see the top docstring in `drsolve_sage_interface.sage`.
-- 
+
 ---
 Author
 Haohai Suo (haohai.suo@mail.sdu.edu.cn)
