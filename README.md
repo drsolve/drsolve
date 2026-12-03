@@ -291,7 +291,7 @@ Haohai Suo ([haohai.suo@mail.sdu.edu.cn](mailto:haohai.suo@mail.sdu.edu.cn))
 
 This library implements the methods described in:
 
-> \*\*Efficient Polynomial System Solving via Dixon Resultants: Applications to AO Primitives\*\*
+**Efficient Polynomial System Solving via Dixon Resultants: Applications to AO Primitives**
 
 * ePrint: [https://eprint.iacr.org/2026/1969](https://eprint.iacr.org/2026/1969)
 * reproduction materials: [https://github.com/drsolve/dixon\_asiacrypt](https://github.com/drsolve/dixon_asiacrypt)
