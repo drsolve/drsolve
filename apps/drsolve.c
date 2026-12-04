@@ -8,6 +8,7 @@
 
 #include "drsolve_cli.h"
 #include "arithmetic_circuit.h"
+#include "f4_complexity_cli.h"
 
 #ifndef PROGRAM_VERSION
 #define PROGRAM_VERSION "unknown"
@@ -66,6 +67,9 @@ void drsolve_cli_print_usage(const char *prog_name)
     printf("    %s examples/example.dr\n", prog_name);
     printf("    %s examples/example_solve.dr -o solution.dr\n", prog_name);
     printf("OTHER OPTIONS:\n");
+    puts("  --f4-estimate n0 s0 q  F4 complexity estimates for MQ systems");
+    puts("                        n0: variables, s0: quadratic equations, q: finite field order");
+    puts("                        See --f4-estimate --help for defaults and options");
     printf("  --method <n>      Determinant method selection (0:Expansion, 1:HNF, 2:Interpolation, 3:Sparse, 4:Bareiss, 5:Fdixon)\n");
     printf("  --step1, --step4  Override the corresponding step (--step1 also accepts grid)\n");
     printf("  --quotient        Use Dixon quotient / Bezoutian construction (automatic for supported MQ when the structural grid is unavailable)\n");
@@ -242,6 +246,12 @@ void drsolve_cli_print_full_usage(const char *prog_name)
     printf("    %s -r --vardeg -m 3 \"[2,3]\" 257 --seed 1234\n", prog_name);
     puts("");
     puts("COMPLEXITY AND REDUCTION:");
+    puts("  --f4-estimate n0 s0 q          F4 complexity estimates for MQ systems.");
+    puts("                                n0: variables, s0: quadratic equations, q: finite field order.");
+    puts("                                Trailing s0 and q may be omitted.");
+    puts("                                Defaults: s0=n0, q=256, omega=2.81, generic.");
+    puts("                                Use --f4-estimate --help for survey/JSON options.");
+    puts("                                Add --time for elapsed time and peak RSS on stderr.");
     puts("  -c, --comp                    Complexity analysis (alias --complexity).");
     puts("                                FIELD is optional; counts coefficient-field operations.");
     puts("                                Omit FIELD to assume sufficiently large characteristic and order.");
@@ -471,6 +481,9 @@ int main(int argc, char *argv[])
 
     for(int i=1;i<argc;i++)if(!strcmp(argv[i],"--circuit"))
         return dr_circuit_cli_main(argc,argv,drsolve_cli_print_version);
+
+    for (int i=1;i<argc;i++)
+        if (!strcmp(argv[i], "--f4-estimate")) return drsolve_f4_cli_main(argc,argv);
 
     if (!validate_cli_options(argc, argv)) {
         return 1;

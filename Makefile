@@ -165,7 +165,12 @@ EXTERNAL_STATIC_ALL_LIBS = $(PML_STATIC_LIBS) $(FLINT_STATIC_LIBS) \
 # ============================================================
 # Source files for the math library (in src directory)
 # ============================================================
-MATH_SOURCES = $(SRC_DIR)/dixon/dixon_complexity.c \
+MATH_SOURCES = $(SRC_DIR)/f4_complexity/exact.c \
+               $(SRC_DIR)/f4_complexity/budgets.c \
+               $(SRC_DIR)/f4_complexity/costs.c \
+               $(SRC_DIR)/f4_complexity/routes.c \
+               $(SRC_DIR)/f4_complexity/report.c \
+               $(SRC_DIR)/dixon/dixon_complexity.c \
                $(SRC_DIR)/dixon/dixon_rank_predictor.c \
                $(SRC_DIR)/dixon/dixon_exterior.c \
                $(SRC_DIR)/dixon/dixon_recursive.c \
@@ -220,7 +225,7 @@ MATH_OBJECTS = $(patsubst $(SRC_DIR)/%.c,$(BUILD_DIR)/%.o,$(MATH_SOURCES))
 # CLI source files. Keep the process entry point separate from the CLI
 # implementation so the executable boundary stays small and testable.
 DIXON_SRC = $(APPS_DIR)/drsolve.c
-CLI_SOURCES = $(DIXON_SRC) $(APPS_DIR)/drsolve_cli.c
+CLI_SOURCES = $(DIXON_SRC) $(APPS_DIR)/drsolve_cli.c $(APPS_DIR)/f4_complexity_cli.c
 
 # All source files (for LTO compilation)
 ALL_SOURCES = $(CLI_SOURCES) $(MATH_SOURCES)
@@ -1467,3 +1472,16 @@ dixon-rank-predictor: $(BUILD_DIR)/dixon_rank_predictor
 
 $(BUILD_DIR)/dixon_rank_predictor: $(SRC_DIR)/dixon/dixon_rank_predictor_cli.c $(BUILD_DIR)/dixon/dixon_rank_predictor.o $(BUILD_DIR)/dixon/dixon_exterior.o
 	$(CC) $(ALL_CFLAGS) -o $@ $^ $(FLINT_LIBS) -lgmp $(RPATH_FLAGS) $(LDFLAGS)
+
+# Native F4 model oracle and exact-integer budget comparison.
+F4_SOURCES = $(wildcard $(SRC_DIR)/f4_complexity/*.c)
+$(BUILD_DIR)/f4_test_driver $(BUILD_DIR)/f4_test_asan: | $(BUILD_DIR)
+$(BUILD_DIR)/f4_test_driver: $(SRC_DIR)/test/cli/f4_test_driver.c $(APPS_DIR)/f4_complexity_cli.c $(F4_SOURCES) $(wildcard $(SRC_DIR)/f4_complexity/*.h) $(APPS_DIR)/f4_complexity_cli.h $(SRC_DIR)/drsolve_memory.h
+	$(CC) $(ALL_CFLAGS) -o $@ $(SRC_DIR)/test/cli/f4_test_driver.c $(APPS_DIR)/f4_complexity_cli.c $(F4_SOURCES) $(FLINT_LIBS) -lgmp -lm $(RPATH_FLAGS) $(LDFLAGS)
+
+.PHONY: test-f4-complexity
+test-f4-complexity: $(BUILD_DIR)/f4_test_driver
+	python3 $(SRC_DIR)/test/cli/f4_complexity_cli_test.py ./$(BUILD_DIR)/f4_test_driver
+
+$(BUILD_DIR)/f4_test_asan: $(SRC_DIR)/test/cli/f4_test_driver.c $(APPS_DIR)/f4_complexity_cli.c $(F4_SOURCES) $(wildcard $(SRC_DIR)/f4_complexity/*.h) $(APPS_DIR)/f4_complexity_cli.h $(SRC_DIR)/drsolve_memory.h
+	$(CC) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc -Iapps $(INCLUDE_FLAGS) -o $@ $(SRC_DIR)/test/cli/f4_test_driver.c $(APPS_DIR)/f4_complexity_cli.c $(F4_SOURCES) $(FLINT_LIBS) -lgmp -lm $(RPATH_FLAGS)

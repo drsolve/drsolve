@@ -607,6 +607,11 @@ set(MATH_INTERNAL_HEADERS
 )
 
 set(MATH_SOURCES
+  src/f4_complexity/exact.c
+  src/f4_complexity/budgets.c
+  src/f4_complexity/costs.c
+  src/f4_complexity/routes.c
+  src/f4_complexity/report.c
   src/dixon/dixon_rank_predictor.c
   src/dixon/dixon_exterior.c
   src/dixon/dixon_complexity.c
@@ -734,6 +739,7 @@ endif()
 set(CLI_SOURCES
   apps/drsolve.c
   apps/drsolve_cli.c
+  apps/f4_complexity_cli.c
 )
 
 # Keep CLI sources outside libdrsolve; direct compilation remains the default.
@@ -1377,7 +1383,22 @@ if(BUILD_TESTING)
     -include ${CMAKE_CURRENT_SOURCE_DIR}/src/test/mq/mq_dag_hook.h)
   target_sources(mq_dag_core_test PRIVATE $<TARGET_OBJECTS:mq_dag_backend>)
 
+  add_executable(f4_test_driver
+    src/test/cli/f4_test_driver.c
+    apps/f4_complexity_cli.c
+    src/f4_complexity/exact.c
+    src/f4_complexity/budgets.c
+    src/f4_complexity/costs.c
+    src/f4_complexity/routes.c
+    src/f4_complexity/report.c)
+  drsolve_target_common(f4_test_driver)
+  target_include_directories(f4_test_driver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/apps)
+  target_compile_options(f4_test_driver PRIVATE -UNDEBUG)
+
   if(Python3_Interpreter_FOUND)
+    add_test(NAME drsolve_f4_complexity
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/src/test/cli/f4_complexity_cli_test.py
+              $<TARGET_FILE:f4_test_driver> --cli $<TARGET_FILE:drsolve_exe>)
     add_test(NAME drsolve_dixon_grid_cli
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/src/test/cli/dixon_grid_cli_test.py
               $<TARGET_FILE:drsolve_exe>)

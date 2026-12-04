@@ -11,6 +11,7 @@ Website: <https://drsolve.github.io>
   - Extension fields F_{p^k}: Further optimized for binary fields F_{2^n} with n in {4, 8, 16, 32, 64, 128}.
 - Rational field ℚ: Rational reconstruction via multi-prime CRT. Set field_size = 0 to enable.
 - Complexity analysis — estimates Dixon matrix size, Bezout degree bound, and operation count before computing
+- We also provide a precise F4 complexity estimator for multivariate quadratic (MQ) systems.
 
 ---
 
@@ -147,6 +148,15 @@ Example:
 ```bash
 ./drsolve -c "x^3+y^3+z^3, x^2*y+y^2*z+z^2*x, x+y+z-1" "x,y" 257
 ```
+
+For multivariate quadratic (MQ) systems, `--f4-estimate n0 s0 q` estimates F4 matrix work:
+`n0` is the number of variables, `s0` the number of quadratic equations, and `q` the finite field order (`n0 >= s0 >= 1`).
+Trailing `s0` and `q` default to `n0` and `256`; the default model is generic.
+
+```bash
+./drsolve --f4-estimate 32 32 256 --omega 2.81 --time
+```
+`--time` reports elapsed time and process peak memory on stderr; use `--f4-estimate --help` for more options.
 
 #### Random mode
 Generate random polynomial systems for testing and benchmarking.

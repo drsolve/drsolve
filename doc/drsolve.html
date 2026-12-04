@@ -458,6 +458,7 @@ footer {
     <li><strong>Prime fields F<sub>p</sub> (any size)</strong> — Implemented with FLINT modular arithmetic, optionally accelerated by PML.</li>
     <li><strong>Extension fields GF(p<sup>k</sup>)</strong> — Further optimized for GF(2^8), GF(2^16), GF(2^32), GF(2^64), GF(2^128).</li>
     <li><strong>Rational field ℚ</strong> — Rational reconstruction via multi-prime CRT.</li>
+    <li>We also provide a <strong>precise F4 complexity estimator</strong> for multivariate quadratic (MQ) systems.</li>
   </ul>
 
   <h2>Dependencies</h2>
@@ -631,6 +632,22 @@ Total complexity (log2): 33.549230</pre>
       <tr><td>File input <code>example.dr</code></td><td><code>example_comp.dr</code></td></tr>
     </table>
     <p>The report file contains all of the above fields plus the omega value used.</p>
+
+    <h3>F4 complexity estimation for MQ systems</h3>
+    <p>
+      <code>--f4-estimate n0 s0 q</code> estimates F4 matrix work for multivariate quadratic (MQ) systems.
+      <code>n0</code> is the number of variables, <code>s0</code> the number of quadratic equations,
+      and <code>q</code> the finite field order (<code>n0 &gt;= s0 &gt;= 1</code>).
+      Trailing <code>s0</code> and <code>q</code> default to <code>n0</code> and <code>256</code>; the default model is generic.
+    </p>
+    <div class="code-block">
+      <button class="copy-btn" onclick="copyPre(this)">copy</button>
+      <pre>./drsolve --f4-estimate <span class="num">32 32 256</span> --omega <span class="num">2.81</span> --time</pre>
+    </div>
+    <p>
+      <code>--time</code> reports elapsed time and process peak memory on stderr.
+      Use <code>--f4-estimate --help</code> for more options.
+    </p>
   </div>
 
   <!-- Fields -->
