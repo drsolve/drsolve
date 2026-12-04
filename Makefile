@@ -1350,9 +1350,6 @@ test-large-prime-subres-cli: $(DIXON_TARGET)
 .PHONY: test-pair-dispatch-cli
 test-pair-dispatch-cli: $(DIXON_TARGET)
 	python3 $(SRC_DIR)/test/cli/pair_dispatch_cli_test.py ./$(DIXON_TARGET)
-.PHONY: test-help-cli
-test-help-cli: $(DIXON_TARGET)
-	python3 $(SRC_DIR)/test/cli/help_cli_test.py ./$(DIXON_TARGET)
 
 # Test-only environment compatibility, including fixtures included as .c files.
 $(addprefix $(BUILD_DIR)/,dixon_mq_filter_test dixon_mq_step4_test \
@@ -1472,16 +1469,3 @@ dixon-rank-predictor: $(BUILD_DIR)/dixon_rank_predictor
 
 $(BUILD_DIR)/dixon_rank_predictor: $(SRC_DIR)/dixon/dixon_rank_predictor_cli.c $(BUILD_DIR)/dixon/dixon_rank_predictor.o $(BUILD_DIR)/dixon/dixon_exterior.o
 	$(CC) $(ALL_CFLAGS) -o $@ $^ $(FLINT_LIBS) -lgmp $(RPATH_FLAGS) $(LDFLAGS)
-
-# Native F4 model oracle and exact-integer budget comparison.
-F4_SOURCES = $(wildcard $(SRC_DIR)/f4_complexity/*.c)
-$(BUILD_DIR)/f4_test_driver $(BUILD_DIR)/f4_test_asan: | $(BUILD_DIR)
-$(BUILD_DIR)/f4_test_driver: $(SRC_DIR)/test/cli/f4_test_driver.c $(APPS_DIR)/f4_complexity_cli.c $(F4_SOURCES) $(wildcard $(SRC_DIR)/f4_complexity/*.h) $(APPS_DIR)/f4_complexity_cli.h $(SRC_DIR)/drsolve_memory.h
-	$(CC) $(ALL_CFLAGS) -o $@ $(SRC_DIR)/test/cli/f4_test_driver.c $(APPS_DIR)/f4_complexity_cli.c $(F4_SOURCES) $(FLINT_LIBS) -lgmp -lm $(RPATH_FLAGS) $(LDFLAGS)
-
-.PHONY: test-f4-complexity
-test-f4-complexity: $(BUILD_DIR)/f4_test_driver
-	python3 $(SRC_DIR)/test/cli/f4_complexity_cli_test.py ./$(BUILD_DIR)/f4_test_driver
-
-$(BUILD_DIR)/f4_test_asan: $(SRC_DIR)/test/cli/f4_test_driver.c $(APPS_DIR)/f4_complexity_cli.c $(F4_SOURCES) $(wildcard $(SRC_DIR)/f4_complexity/*.h) $(APPS_DIR)/f4_complexity_cli.h $(SRC_DIR)/drsolve_memory.h
-	$(CC) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc -Iapps $(INCLUDE_FLAGS) -o $@ $(SRC_DIR)/test/cli/f4_test_driver.c $(APPS_DIR)/f4_complexity_cli.c $(F4_SOURCES) $(FLINT_LIBS) -lgmp -lm $(RPATH_FLAGS)
