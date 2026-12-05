@@ -43,8 +43,16 @@ static void route_json(FILE *f, Model *m, const f4_route_t *r)
         for (slong i = 0; i < r->blocks - 1; i++)
             fprintf(f, "%s%ld", i ? "," : "", r->linearizations[i]);
         fputc(']', f);
-    } else
+    } else {
         fprintf(f, ",\"core\":%ld", r->core);
+        if (r->reduction) fprintf(f, ",\"reduction\":\"%s\"",r->reduction);
+        fputs(",\"auxiliary\":[",f);
+        if (r->auxiliary_size) {
+            fprintf(f,"[%ld,%ld]",r->auxiliary_size,r->auxiliary_calls);
+            if (r->auxiliary_size > 1) fprintf(f,",[%ld,1]",r->auxiliary_size-1);
+        }
+        fputc(']',f);
+    }
     fputc('}', f);
 }
 static double ledger_total(Model *m)
@@ -58,21 +66,26 @@ void f4_report_print(FILE *f, f4_report_t *m, int verbosity, int json)
 {
     const f4_route_t *best = f4_best(m);
     f4_route_t comparison = {0};
-    if ((verbosity || json) && !(m->opt.scope == F4_PAPER_ONLY && best->blocks)) {
+    if ((verbosity || json) && m->core) {
         Price p = f4_direct_price(m, m->core);
+        const f4_route_t *reference = m->methods[0].available ? &m->methods[0] : best;
+        Price aux = f4_auxiliary_price(m,reference->auxiliary_size,reference->auxiliary_calls,1);
         comparison = (f4_route_t){.available = 1, .core = m->core,
-                                 .upper = p.upper, .lower = p.lower};
+            .reduction = reference->reduction, .auxiliary_size = reference->auxiliary_size,
+            .auxiliary_calls = reference->auxiliary_calls,
+            .upper = f4_logadd(p.upper,aux.upper), .lower = f4_logadd(p.lower,aux.lower)};
     }
     if (verbosity >= 2)
         f4_route_diagnostics(m, best);
     if (json) {
         fputs("{\"q\":", f);
         fmpz_fprint(f, m->q);
-        fprintf(f,
-                ",\"n0\":%ld,\"s0\":%ld,\"omega\":%.17g,\"preset\":\"%s\",\"reduction\":\"%s\","
-                "\"core\":",
-                m->opt.n, m->opt.s, m->opt.omega, m->preset, m->reduction);
-        if (m->opt.scope == F4_PAPER_ONLY && best->blocks)
+        fprintf(f, ",\"n0\":%ld,\"s0\":%ld,\"omega\":%.17g,\"preset\":",
+                m->opt.n,m->opt.s,m->opt.omega);
+        if (m->preset) fprintf(f,"\"%s\"",m->preset);
+        else fputs("null",f);
+        fprintf(f,",\"reduction\":\"%s\",\"core\":",m->reduction);
+        if (!m->core)
             fputs("null", f);
         else
             fprintf(f, "%ld", m->core);
@@ -89,7 +102,6 @@ void f4_report_print(FILE *f, f4_report_t *m, int verbosity, int json)
         route_json(f, m, comparison.available ? &comparison : NULL);
         fputs(",\"survey_best\":", f);
         route_json(f, m, f4_survey_best(m));
-        fprintf(f, ",\"skipped_two_block\":%s", m->skipped ? "true" : "false");
         if (verbosity >= 2) {
             fputs(",\"diagnostics\":[", f);
             for (size_t i = 0; i < m->ndiag; i++) {
@@ -118,7 +130,11 @@ void f4_report_print(FILE *f, f4_report_t *m, int verbosity, int json)
     fputs("q=", f);
     fmpz_fprint(f, m->q);
     fprintf(f, "  n0=%ld  s0=%ld  omega=%.6g\n", m->opt.n, m->opt.s, m->opt.omega);
-    fprintf(f, "Preset: %s | reduction: %s\n", m->preset, m->reduction);
+    if (m->opt.scope == F4_PAPER_ONLY)
+        fprintf(f,"Paper preset: %s | reduction: %s\n",m->preset,m->reduction);
+    else if (m->core)
+        fprintf(f,"Square baseline: %s | core: %ld\n",m->reduction,m->core);
+    else fputs("Route: specified partition\n",f);
     fputs("Conditional on the paper's staircase and pivot profiles; matrix work only.\n", f);
     fputs("Lower and Upper refer to F4 column counts; Lower is not an attack-complexity lower "
           "bound.\n",
@@ -154,16 +170,14 @@ void f4_report_print(FILE *f, f4_report_t *m, int verbosity, int json)
                 fputs("  Assumes full quadratic column rank on every assignment.\n", f);
         }
     }
-    if (m->skipped)
-        fputs("Skipped two-block candidate: terminal dimensions outside both F4 budgets.\n", f);
     fprintf(f, "Lowest Upper among explored routes: %s", method_name(best->equation));
     if (verbosity >= 2)
         fprintf(f, " (5.%d)", best->equation);
     fprintf(f, ", 2^%.4f field operations (2^%.4f gate equivalents).\n",
             best->upper, best->upper + m->gates);
     for (int detail = 0; verbosity >= 2 && detail < 1 + comparison.available; detail++) {
-        const f4_route_t *shown = detail ? &comparison : best;
-        if (detail) f4_route_diagnostics(m, shown);
+        const f4_route_t *shown = comparison.available && !detail ? &comparison : best;
+        f4_route_diagnostics(m, shown);
         fprintf(f, "\nUpper matrix budgets for %s (all sizes and costs in log2).\n",
                 method_name(shown->equation));
         fputs("Dense storage envelope = (reducers + targets)*columns*ceil(log2(q)) bits.\n", f);

@@ -124,6 +124,72 @@ static Row narrow_square(Model *m, Row r)
     r.assembly = A(r.mass, M(r.n, r.length));
     return r;
 }
+/* Mandatory Schur work is a safe partial Upper cost, independent of reducer
+ * support geometry. It is unrelated to the reported Lower width scenario. */
+static Z generators(Model *m, slong r, slong s, slong d)
+{
+    Z rank = I(0);
+    for (slong j = 1; j <= r; j++)
+        rank = A(rank, zmax(I(0), S(H(j,s,d-1), H(j,s,d))));
+    return rank;
+}
+double f4_square_floor(Model *m, slong n)
+{
+    Cache *cache = cached(m, 6, n, n, 0);
+    if (cache) return cache->v[0];
+    Mark start = f4_arena_mark(m->a);
+    double total = f4_logadd(f4_row_cost(m, input_row(m,n,n,1)),
+                              f4_row_cost(m, input_row(m,n,n,0)));
+    for (slong d = 3; d < n+3; d++) {
+        Mark phase = f4_arena_mark(m->a);
+        Z pairs = f4_pairs_count(m,n,n,d-1);
+        if (nz(pairs)) {
+            Z rank = generators(m,n,n,d), cumulative = I(0);
+            for (slong e = 0; e <= d; e++) cumulative = A(cumulative,H(n,n,e));
+            total = f4_logadd(total, schur(m,(Row){.v=A(H(n,n,d),rank),.n=pairs,.z=rank}));
+            if (nz(rank))
+                total = f4_logadd(total, schur(m,(Row){.v=A(cumulative,rank),.n=rank,.z=rank}));
+        }
+        f4_arena_rewind(m->a,phase);
+    }
+    f4_arena_rewind(m->a,start);
+    save(m,6,n,n,0,&total,1);
+    return total;
+}
+static double assignment_floor(Model *m, slong r, slong s, int shared)
+{
+    Cache *cache = cached(m,7,r,s,shared);
+    if (cache) return cache->v[0];
+    Mark start = f4_arena_mark(m->a);
+    slong regularity = D(r,s), last = regularity-1;
+    int one = s == r+1;
+    slong fall = one ? s-last+1 : -1, stop = one ? fall : regularity;
+    double learn = f4_row_cost(m,input_row(m,r,s,0)), replay = learn;
+    for (slong d = 3; d <= stop; d++) {
+        Mark phase = f4_arena_mark(m->a);
+        Z pairs = f4_pairs_count(m,r,s,d-1);
+        if (nz(pairs)) {
+            Z rank = generators(m,r,s,d), residual = rank;
+            for (slong e = 0; e <= d; e++) residual = A(residual,H(r,s,e));
+            rank = one || d < regularity ? A(rank,d == fall ? H(r,s,last) : I(0)) : residual;
+            learn = f4_logadd(learn,schur(m,(Row){.v=residual,.n=pairs,.z=rank}));
+            if (shared && nz(rank))
+                replay = f4_logadd(replay,schur(m,(Row){.v=residual,.n=rank,.z=rank}));
+        }
+        f4_arena_rewind(m->a,phase);
+    }
+    if (one) for (slong e = last; e > 0; e--) {
+        Mark phase = f4_arena_mark(m->a);
+        Z v = C(s,e-1), rows = M(I(r),H(r,s,e)), rank = H(r,s,e-1);
+        if (nz(rows)) learn = f4_logadd(learn,schur(m,(Row){.v=v,.n=rows,.z=rank}));
+        if (shared && nz(rank)) replay = f4_logadd(replay,schur(m,(Row){.v=v,.n=rank,.z=rank}));
+        f4_arena_rewind(m->a,phase);
+    }
+    double total = shared ? f4_logadd(learn,m->logq+replay) : learn;
+    f4_arena_rewind(m->a,start);
+    save(m,7,r,s,shared,&total,1);
+    return total;
+}
 Price f4_direct_price(Model *m, slong n)
 {
     Mark start = f4_arena_mark(m->a);
@@ -152,12 +218,12 @@ Price f4_direct_price(Model *m, slong n)
     f4_arena_rewind(m->a, start);
     return price;
 }
-void f4_square_price(Model *m, slong n, double out[4])
+static int square_parts(Model *m, slong n, double limit, double out[4])
 {
     Cache *cache = cached(m, 1, n, n, 0);
     if (cache) {
         memcpy(out, cache->v, 4 * sizeof(double));
-        return;
+        return f4_logadd(out[0],out[1]) <= limit + 1e-10;
     }
     Mark start = f4_arena_mark(m->a);
     Budget *affine = f4_budget_new(m, n, n, 0), *top = f4_budget_new(m, n, n, 1);
@@ -173,6 +239,7 @@ void f4_square_price(Model *m, slong n, double out[4])
         m->calls = i ? saved_calls : 0;
         f4_diagnostic(m, "input", 2, input, out[i], 0);
     }
+    int complete = 1;
     for (slong d = 3; d < n + 3; d++) {
         Mark phase = f4_arena_mark(m->a);
         Z rank = affine->generators.v[d];
@@ -206,11 +273,29 @@ void f4_square_price(Model *m, slong n, double out[4])
             }
         }
         f4_arena_rewind(m->a, phase);
+        if (f4_logadd(out[0],out[1]) > limit + 1e-10) {
+            complete = 0;
+            break;
+        }
     }
     m->stage = saved_stage;
     m->calls = saved_calls;
     f4_arena_rewind(m->a, start);
-    save(m, 1, n, n, 0, out, 4);
+    if (complete) save(m, 1, n, n, 0, out, 4);
+    return complete && f4_logadd(out[0],out[1]) <= limit + 1e-10;
+}
+void f4_square_price(Model *m, slong n, double out[4])
+{
+    int ok = square_parts(m,n,INFINITY,out);
+    assert(ok); (void)ok;
+}
+int f4_bounded_square(Model *m, slong n, double limit, Price *out)
+{
+    if (isfinite(limit) && f4_square_floor(m,n) > limit + 1e-10) return 0;
+    double parts[4];
+    if (!square_parts(m,n,limit,parts)) return 0;
+    *out = (Price){f4_logadd(parts[0],parts[1]),f4_logadd(parts[2],parts[3])};
+    return 1;
 }
 /* Keep the original contribution order and summation convention. The
  * Hilbert peak is never used here: only paid Upper work can prune a route. */
@@ -343,6 +428,7 @@ Price f4_assignment_price(Model *m, slong r, slong s)
 int f4_bounded_assignment(Model *m, slong r, slong s, double limit, double *out)
 {
     assert(r < s && !m->recording);
+    if (isfinite(limit) && assignment_floor(m,r,s,0) > limit + 1e-10) return 0;
     Price price;
     if (!assignment_price(m, r, s, limit, 0, &price))
         return 0;
@@ -370,6 +456,7 @@ double f4_wxl(Model *m, slong r, slong s)
 int f4_bounded_shared(Model *m, slong r, int pure, double limit, Price *out)
 {
     assert(!m->recording || limit == INFINITY);
+    if (isfinite(limit) && assignment_floor(m,r,r+1,1) > limit + 1e-10) return 0;
     Cache *cache = cached(m, 4, r, r + 1, pure);
     if (cache) {
         *out = (Price){cache->v[0], cache->v[1]};

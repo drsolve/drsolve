@@ -71,7 +71,7 @@ struct f4_report {
     const char *preset, *reduction;
     slong core;
     f4_route_t methods[4], survey;
-    int best, skipped;
+    int best;
     Diagnostic *diagnostics;
     size_t ndiag, diagcap;
     int recording;
@@ -180,6 +180,9 @@ Price f4_assignment_price(Model *, slong, slong);
 int f4_bounded_assignment(Model *, slong, slong, double, double *);
 void f4_square_price(Model *, slong, double[4]);
 Price f4_direct_price(Model *, slong);
+Price f4_auxiliary_price(Model *, slong, slong, int);
+double f4_square_floor(Model *, slong);
+int f4_bounded_square(Model *, slong, double, Price *);
 Price f4_shared_price(Model *, slong, int);
 int f4_bounded_shared(Model *, slong, int, double, Price *);
 double f4_wxl(Model *, slong, slong);

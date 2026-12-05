@@ -79,7 +79,8 @@ static void record(Model *m, f4_route_t route, int paper)
     if (paper)
         m->survey = route;
     int index = route.equation - 1;
-    if (!m->methods[index].available || route.upper < m->methods[index].upper) {
+    if (!m->methods[index].available || route.upper < m->methods[index].upper ||
+        (route.upper == m->methods[index].upper && route.route_order < m->methods[index].route_order)) {
         if (m->best < 0 || route.upper < m->methods[m->best].upper)
             m->best = index;
         m->methods[index] = route;
@@ -92,6 +93,7 @@ static void record_core(Model *m, int equation, slong guesses, int shared, int p
            (f4_route_t){.equation = equation,
                         .guesses = guesses,
                         .core = m->core,
+                        .reduction = m->reduction,
                         .upper = p.upper,
                         .lower = p.lower},
            paper);
@@ -206,42 +208,172 @@ static void add_partition(Model *m, slong blocks, const slong *a, const slong *b
                         .lower = p.lower},
            paper);
 }
-static int two_block(Model *m, slong out[3])
+static int hashimoto_admissible(Model *m, slong a)
 {
-    double best = INFINITY;
-    slong n = m->opt.n, s = m->opt.s;
-    int found = 0;
-    for (slong a = 1; a < s - 1; a++)
-        for (slong t = 1; t < s - a; t++) {
-            if (a > (n - s) / t)
-                break;
-            slong surplus = s - a - t, maxb = imin(a - 1, (n - a) / a - t);
-            double visits = surplus * m->logq;
-            for (slong b = 0; b <= maxb; b++) {
-                Mark phase = f4_arena_mark(m->a);
-                /* Preserve the reference's four-term summation order: rounded
-                 * ties select the lexicographically first candidate. */
-                double terms[] = {log2((double)a) + f4_wxl(m, t + b, t + b),
-                                  visits + f4_wxl(m, t, t),
-                                  visits + f4_zlog(M(I(a), M(I(b), I(b)))),
-                                  visits + f4_wxl(m, a - b, a - b + surplus)};
-                double peak = -INFINITY, total = 0;
-                for (int i = 0; i < 4; i++)
-                    peak = fmax(peak, terms[i]);
-                for (int i = 0; i < 4; i++)
-                    total += exp2(terms[i] - peak);
-                double cost = peak + log2(total);
-                if (cost < best) {
-                    best = cost;
-                    out[0] = a;
-                    out[1] = t;
-                    out[2] = b;
-                    found = 1;
-                }
-                f4_arena_rewind(m->a, phase);
-            }
+    Mark start = f4_arena_mark(m->a);
+    Z first = M(I(a+1),I(m->opt.s-a+1));
+    Z second = S(M(I(a),I(m->opt.s)),M(I(a-1),I(a-1)));
+    int ok = cmp(I(m->opt.n),zmax(first,second)) >= 0;
+    f4_arena_rewind(m->a,start);
+    return ok;
+}
+Price f4_auxiliary_price(Model *m, slong a, slong calls, int direct)
+{
+    Price total = {-INFINITY,-INFINITY};
+    const char *saved_stage = m->stage;
+    double saved_calls = m->calls;
+    for (int i = 0; a && i < (a > 1 ? 2 : 1); i++) {
+        slong n = a-i;
+        double repetitions = i ? 0 : log2((double)calls);
+        size_t first = m->ndiag;
+        m->stage = "reduction auxiliary";
+        m->calls = 0;
+        Price p;
+        if (direct) p = f4_direct_price(m,n);
+        else {
+            double parts[4]; f4_square_price(m,n,parts);
+            p = (Price){f4_logadd(parts[0],parts[1]),f4_logadd(parts[2],parts[3])};
         }
-    return found;
+        if (m->recording) for (size_t j = first; j < m->ndiag; j++) {
+            m->diagnostics[j].calls += repetitions;
+            snprintf(m->diagnostics[j].name,sizeof(m->diagnostics[j].name),
+                     "reduction auxiliary n=%ld %s",n,direct ? "direct" : "learn + replay");
+        }
+        total.upper = f4_logadd(total.upper,repetitions+p.upper);
+        total.lower = f4_logadd(total.lower,repetitions+p.lower);
+    }
+    m->stage = saved_stage; m->calls = saved_calls;
+    return total;
+}
+static double remaining_budget(double total, double overhead)
+{
+    if (total == INFINITY) return total;
+    total += 1e-10;
+    if (overhead == -INFINITY) return total;
+    if (overhead >= total) return -INFINITY;
+    return total + log2(-expm1((overhead-total)*0.6931471805599453));
+}
+static int hybrid_search(Model *m, slong core, double limit, double *bits, slong *guesses)
+{
+    double best = limit, best_score = INFINITY;
+    slong kbest = -1, seed = 0;
+    if (limit == INFINITY || f4_square_floor(m,core) <= limit+1e-10) {
+        Price p;
+        if (f4_bounded_square(m,core,INFINITY,&p) && p.upper <= limit) {
+            best = p.upper; kbest = 0;
+        }
+    }
+    for (slong k = 0; k < core; k++) {
+        Mark phase = f4_arena_mark(m->a);
+        if (cmp(I(core),N(core-k,2)) > 0) {
+            f4_arena_rewind(m->a,phase); break;
+        }
+        Vec h = f4_profile(m,core-k,core);
+        Z peak = h.v[0];
+        for (slong d = 1; d < h.n; d++) peak = zmax(peak,h.v[d]);
+        double score = k*m->logq + m->opt.omega*f4_zlog(peak);
+        if (score < best_score) { best_score = score; seed = k; }
+        f4_arena_rewind(m->a,phase);
+    }
+    for (slong index = 0; index < core; index++) {
+        slong k = index ? index : seed;
+        if (!k || (index && k == seed)) continue;
+        Mark phase = f4_arena_mark(m->a);
+        int feasible = cmp(I(core),N(core-k,2)) <= 0;
+        f4_arena_rewind(m->a,phase);
+        if (index && (k*m->logq >= best || !feasible)) break;
+        double price;
+        if (!feasible || !f4_bounded_assignment(m,core-k,core,best-k*m->logq,&price)) continue;
+        price += k*m->logq;
+        if (price < best || (price == best && (kbest < 0 || k < kbest))) {
+            best = price; kbest = k;
+        }
+    }
+    *bits = best; *guesses = kbest;
+    return kbest >= 0;
+}
+typedef struct {
+    slong core, a, calls, order;
+    const char *reduction;
+    Price overhead;
+    double score;
+} CoreRoute;
+static int core_order(const void *x, const void *y)
+{
+    const CoreRoute *a = x, *b = y;
+    if (a->score != b->score) return a->score < b->score ? -1 : 1;
+    return (a->order > b->order) - (a->order < b->order);
+}
+static void record_candidate(Model *m, CoreRoute r, int equation, slong k, Price p)
+{
+    record(m,(f4_route_t){.equation=equation,.guesses=k,.core=r.core,
+        .reduction=r.reduction,.auxiliary_size=r.a,.auxiliary_calls=r.calls,.route_order=r.order,
+        .upper=f4_logadd(p.upper,r.overhead.upper),.lower=f4_logadd(p.lower,r.overhead.lower)},0);
+}
+static double route_limit(Model *m, int eq, CoreRoute r)
+{
+    return m->methods[eq-1].available ? remaining_budget(m->methods[eq-1].upper,r.overhead.upper) : INFINITY;
+}
+static const char *search_cores(Model *m)
+{
+    const f4_options_t *opt = &m->opt;
+    slong count = 0;
+    CoreRoute *routes = f4_arena_alloc(&m->permanent,(size_t)(opt->s/2)+1,sizeof(CoreRoute));
+    if (opt->hashimoto <= 0) {
+        slong drop = fmpz_is_even(m->q) ? imin(opt->s-1,opt->n/opt->s-1) : 0;
+        routes[count++] = (CoreRoute){.core=opt->s-drop,
+            .reduction=drop ? "Thomae-Wolf" : opt->n == opt->s ? "square" : "square slice"};
+    }
+    slong first = opt->hashimoto > 0 ? opt->hashimoto : 1;
+    slong last = opt->hashimoto > 0 ? opt->hashimoto : opt->hashimoto == -1 ? opt->s/2 : 0;
+    for (slong a = first; a <= last; a++) if (hashimoto_admissible(m,a)) {
+        routes[count] = (CoreRoute){.core=opt->s-a,.a=a,.calls=opt->s-a+1,
+                                   .order=count,.reduction="Hashimoto"};
+        count++;
+    }
+    if (!count) return "the specified Hashimoto reduction is not admissible";
+    int fixed = opt->guesses_given || opt->shared_trace;
+    slong kfixed = opt->shared_trace ? 1 : opt->guesses;
+    for (slong i = 0; i < count; i++) {
+        if (fixed && (kfixed >= routes[i].core || (opt->shared_trace && routes[i].core < 3)))
+            return "guesses must be smaller than every selected core; shared traces need at least three variables";
+        if (fixed && kfixed && !opt->shared_trace) {
+            Mark phase = f4_arena_mark(m->a);
+            int valid = cmp(I(routes[i].core),N(routes[i].core-kfixed,2)) <= 0;
+            f4_arena_rewind(m->a,phase);
+            if (!valid) return "fixed guesses leave too few independent quadratic input pivots";
+        }
+        routes[i].overhead = f4_auxiliary_price(m,routes[i].a,routes[i].calls,0);
+        routes[i].score = f4_logadd(opt->omega*routes[i].core,routes[i].overhead.upper);
+    }
+    qsort(routes,count,sizeof(*routes),core_order);
+    /* Complete hybrid optima can be reused when two reductions have the same core. */
+    double *hybrid_bits = f4_arena_alloc(&m->permanent,count,sizeof(double));
+    slong *hybrid_k = f4_arena_alloc(&m->permanent,count,sizeof(slong));
+    for (slong i = 0; i < count; i++) hybrid_k[i] = -1;
+    for (slong i = 0; i < count; i++) {
+        CoreRoute r = routes[i]; m->core = r.core;
+        if (fixed) {
+            record_candidate(m,r,opt->shared_trace ? 3 : kfixed ? 2 : 1,kfixed,
+                             core_price(m,kfixed,opt->shared_trace));
+            continue;
+        }
+        Price p;
+        double limit = route_limit(m,1,r);
+        if (limit != -INFINITY && f4_bounded_square(m,r.core,limit,&p)) record_candidate(m,r,1,0,p);
+        limit = route_limit(m,2,r);
+        for (slong j = 0; j < i; j++) if (routes[j].core == r.core && hybrid_k[j] >= 0) {
+            hybrid_bits[i] = hybrid_bits[j]; hybrid_k[i] = hybrid_k[j]; break;
+        }
+        if (hybrid_k[i] < 0 && limit != -INFINITY)
+            hybrid_search(m,r.core,limit,&hybrid_bits[i],&hybrid_k[i]);
+        if (hybrid_k[i] > 0 && hybrid_bits[i] <= limit)
+            record_candidate(m,r,2,hybrid_k[i],core_price(m,hybrid_k[i],0));
+        limit = route_limit(m,3,r);
+        if (r.core >= 3 && limit != -INFINITY && f4_bounded_shared(m,r.core-1,0,limit,&p) && p.upper <= limit)
+            record_candidate(m,r,3,1,p);
+    }
+    return NULL;
 }
 static int field_prime(fmpz_t prime, const fmpz_t q)
 {
@@ -269,8 +401,23 @@ f4_report_t *f4_estimate(const fmpz_t q, const f4_options_t *opt, char *error, s
         problem = "dimensions exceed the machine index range";
     else if (!isfinite(opt->omega) || opt->omega < 2 || opt->omega > 3)
         problem = "omega must lie in [2, 3]";
-    else if (opt->scope < F4_GENERIC || opt->scope > F4_PAPER_ONLY)
+    else if (opt->scope < F4_AUTO || opt->scope > F4_PAPER_ONLY)
         problem = "invalid F4 scope";
+    if (!problem && (opt->hashimoto < -1 || opt->hashimoto > opt->s/2))
+        problem = "Hashimoto reduction must be auto or an integer in [1, s0/2]";
+    if (!problem && (opt->blocks < 0 || opt->blocks == 1 || (opt->blocks && !opt->partition)))
+        problem = "a partition requires at least two blocks";
+    if (!problem && opt->linearizations && !opt->blocks)
+        problem = "linearizations require a partition";
+    if (!problem && opt->guesses_given && opt->guesses < 0)
+        problem = "guesses must be nonnegative";
+    if (!problem && opt->blocks && (opt->hashimoto || opt->guesses_given))
+        problem = "an explicit partition cannot be combined with Hashimoto or guesses";
+    if (!problem && !opt->blocks && opt->shared_trace && opt->guesses_given && opt->guesses != 1)
+        problem = "shared traces require exactly one guess";
+    if (!problem && opt->scope == F4_PAPER_ONLY &&
+        (opt->hashimoto || opt->blocks || opt->guesses_given || opt->shared_trace))
+        problem = "paper verification uses fixed settings; custom route options are not allowed";
     if (problem) {
         if (error && size)
             snprintf(error, size, "%s", problem);
@@ -286,7 +433,7 @@ f4_report_t *f4_estimate(const fmpz_t q, const f4_options_t *opt, char *error, s
     if (!field_prime(m->prime, q))
         problem = "q must be a prime power";
     const Preset *preset = NULL;
-    if (opt->scope != F4_GENERIC)
+    if (opt->scope == F4_PAPER_ONLY)
         for (size_t i = 0; i < sizeof(presets) / sizeof(*presets); i++)
             if (fmpz_equal_ui(q, presets[i].q) && opt->n == presets[i].n &&
                 opt->s == presets[i].s) {
@@ -304,7 +451,7 @@ f4_report_t *f4_estimate(const fmpz_t q, const f4_options_t *opt, char *error, s
     }
     m->logq = f4_zlog(q);
     m->gates = log2(2 * m->logq * m->logq + m->logq);
-    m->preset = preset ? preset->name : "generic";
+    m->preset = preset ? preset->name : NULL;
     m->reduction = preset ? preset->reduction : opt->n == opt->s ? "square" : "square slice";
     m->core = opt->s;
     if (!strcmp(m->reduction, "Thomae-Wolf"))
@@ -312,11 +459,13 @@ f4_report_t *f4_estimate(const fmpz_t q, const f4_options_t *opt, char *error, s
     else if (!strcmp(m->reduction, "Hashimoto")) {
         slong drop = 0;
         for (slong a = 1; a <= opt->s / 2; a++)
-            if (opt->n >= imax((a + 1) * (opt->s - a + 1), a * opt->s - (a - 1) * (a - 1)))
+            if (hashimoto_admissible(m,a))
                 drop = a;
         m->core -= drop;
     }
-    if (preset && preset->guesses >= 0) {
+    int main_qr_partition = preset && !strcmp(preset->name,"QR-UOV V") &&
+                            opt->omega != 2.37 && opt->omega != 2.25;
+    if (preset && preset->guesses >= 0 && !main_qr_partition) {
         slong k = preset->guesses;
         if (opt->omega == 2.37 || opt->omega == 2.25)
             k = strcmp(preset->name, "uov-Ip") != 0;
@@ -325,78 +474,44 @@ f4_report_t *f4_estimate(const fmpz_t q, const f4_options_t *opt, char *error, s
     }
     if (preset && preset->blocks)
         add_partition(m, preset->blocks, preset->a, preset->b, 0, 1);
-    if (opt->scope != F4_PAPER_ONLY) {
-        record_core(m, 1, 0, 0, 0);
-        double best = m->methods[0].upper, best_score = INFINITY;
-        slong guesses = 0, seed = 0;
-        /* The Hilbert peak orders candidates only. All pruning below is
-         * based on nonnegative contributions to the Upper model. */
-        for (slong k = 0; k < m->core; k++) {
-            Mark phase = f4_arena_mark(m->a);
-            if (cmp(I(m->core), N(m->core - k, 2)) > 0) {
-                f4_arena_rewind(m->a, phase);
-                break;
-            }
-            Vec h = f4_profile(m, m->core - k, m->core);
-            Z peak = h.v[0];
-            for (slong d = 1; d < h.n; d++)
-                peak = zmax(peak, h.v[d]);
-            double score = k * m->logq + opt->omega * f4_zlog(peak);
-            if (score < best_score) {
-                best_score = score;
-                seed = k;
-            }
-            f4_arena_rewind(m->a, phase);
-        }
-        if (seed) {
-            double price;
-            if (f4_bounded_assignment(m, m->core - seed, m->core, best - seed * m->logq, &price)) {
-                price += seed * m->logq;
-                if (price < best) {
-                    best = price;
-                    guesses = seed;
-                }
-            }
-        }
-        for (slong k = 1; k < m->core; k++) {
-            if (k * m->logq >= best || cmp(I(m->core), N(m->core - k, 2)) > 0)
-                break;
-            if (k == seed)
-                continue;
-            double price;
-            if (!f4_bounded_assignment(m, m->core - k, m->core, best - k * m->logq, &price))
-                continue;
-            price += k * m->logq;
-            if (price < best || (price == best && k < guesses)) {
-                best = price;
-                guesses = k;
-            }
-        }
-        if (guesses)
-            record_core(m, 2, guesses, 0, 0);
-        if (m->core >= 3)
-            record_core(m, 3, 1, 1, 0);
-        if (opt->n > opt->s) {
-            slong allocation[3];
-            if (two_block(m, allocation)) {
-                slong a[] = {allocation[0], allocation[1]}, b[] = {allocation[2]};
-                slong r = a[0] - b[0], s = r + opt->s - a[0] - a[1];
-                if (cmp(N(r, 2), I(s)) < 0 && cmp(I(s), C(r + 2, 2)) < 0)
-                    m->skipped = 1;
-                else if (!(preset && preset->blocks == 2 && a[0] == preset->a[0] &&
-                           a[1] == preset->a[1] && b[0] == preset->b[0]))
-                    add_partition(m, 2, a, b, 0, 0);
-            }
-            for (slong t = 1; t <= (opt->s - 1) / 2; t++) {
-                slong a[] = {opt->s - 1 - t, t}, b[] = {0};
-                if (a[0] >= 2 && admissible(m, 2, a, b))
-                    add_partition(m, 2, a, b, 1, 0);
-            }
-        }
+    if (main_qr_partition) {
+        slong a[] = {101,3}, b[] = {0};
+        add_partition(m,2,a,b,1,1);
     }
-    if (preset && preset->blocks)
-        m->reduction =
-            opt->scope == F4_PAPER_ONLY ? "partition" : "partition and generic square slice";
+    if (opt->scope != F4_PAPER_ONLY) {
+        if (opt->blocks) {
+            slong *b = f4_arena_alloc(&m->permanent,opt->blocks-1,sizeof(slong));
+            if (opt->linearizations) memcpy(b,opt->linearizations,(opt->blocks-1)*sizeof(slong));
+            else memset(b,0,(opt->blocks-1)*sizeof(slong));
+            if (!admissible(m,opt->blocks,opt->partition,b))
+                problem = "the specified partition and linearizations are not admissible";
+            else {
+                slong outer = opt->s;
+                for (slong i=0;i<opt->blocks;i++) outer -= opt->partition[i];
+                slong r = opt->partition[0]-b[0], equations = r+outer;
+                if (opt->shared_trace && (outer != 1 || r < 2))
+                    problem = "a shared terminal requires one outer guess and at least two residual variables";
+                else if (cmp(N(r,2),I(equations)) < 0 && cmp(I(equations),C(r+2,2)) < 0)
+                    problem = "terminal dimensions outside both F4 budgets";
+                else add_partition(m,opt->blocks,opt->partition,b,opt->shared_trace,0);
+            }
+            m->core = 0; m->reduction = "specified partition";
+        } else problem = search_cores(m);
+    }
+    if (problem) {
+        if (error && size) snprintf(error,size,"%s",problem);
+        f4_report_free(m); return NULL;
+    }
+    /* Stable method ordering breaks equal-cost ties independently of search order. */
+    m->best = -1;
+    for (int i=0;i<4;i++) if (m->methods[i].available &&
+        (m->best < 0 || m->methods[i].upper < m->methods[m->best].upper)) m->best=i;
+    if (preset && (preset->blocks || main_qr_partition)) {
+        m->core = 0; m->reduction = "partition";
+    } else if (opt->scope != F4_PAPER_ONLY && !opt->blocks) {
+        const f4_route_t *reference = m->methods[0].available ? &m->methods[0] : f4_best(m);
+        m->core = reference->core; m->reduction = reference->reduction;
+    }
     f4_arena_rewind(&m->scratch, (Mark){0});
     if (error && size)
         *error = 0;
@@ -431,6 +546,7 @@ void f4_route_diagnostics(Model *m, const f4_route_t *route)
     m->recording = 1;
     m->calls = 0;
     m->stage = NULL;
+    f4_auxiliary_price(m,route->auxiliary_size,route->auxiliary_calls,route->equation == 0);
     if (route->equation == 0) {
         m->stage = "direct affine";
         f4_direct_price(m, route->core);
@@ -455,4 +571,28 @@ void f4_route_diagnostics(Model *m, const f4_route_t *route)
     m->stage = NULL;
     m->calls = 0;
     f4_arena_rewind(&m->scratch, (Mark){0});
+}
+
+static const f4_paper_case_t paper_cases[] = {
+    {"uov-Ip", 256, 119, 45, 0, 126.76, 136.05},
+    {"uov-Is", 16, 160, 64, 12, 166.59, 174.83},
+    {"uov-III", 256, 193, 72, 1, 209.96, 215.85},
+    {"uov-V", 256, 259, 96, 1, 270.80, 284.86},
+    {"QR-UOV I", 127, 210, 54, 0, 145.99, 156.31},
+    {"QR-UOV III", 127, 306, 78, 1, 215.02, 226.39},
+    {"QR-UOV V", 127, 411, 105, 1, 289.94, 303.59},
+    {"MQOM I", 16, 64, 64, 17, 170.63, 177.12},
+    {"MQOM III", 16, 96, 96, 21, 246.00, 257.09},
+    {"MQOM V", 16, 128, 128, 30, 318.31, 336.28},
+    {"MAYO1", 16, 880, 80, 33, 152.32, 152.33},
+    {"MAYO3", 16, 1298, 108, 51, 223.22, 223.22},
+    {"MAYO5", 16, 1848, 142, 36, 312.34, 322.57},
+    {"SNOVA I-B", 16, 744, 96, 24, 221.67, 230.49},
+    {"SNOVA III-B", 16, 1032, 120, 24, 277.27, 289.30},
+    {"SNOVA V-B", 16, 1350, 150, 35, 349.23, 363.21},
+};
+slong f4_paper_count(void) { return sizeof(paper_cases)/sizeof(*paper_cases); }
+const f4_paper_case_t *f4_paper_case(slong id)
+{
+    return id >= 1 && id <= f4_paper_count() ? paper_cases+id-1 : NULL;
 }

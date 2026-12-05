@@ -27,7 +27,7 @@ compare("[2]*40", 45, 40, "256")
 compare("[2]*4", 4, 4, "16", explicit_n=False)
 compare("[2,2]*2+[2]", 6, 5, "2^8", "--omega", "2.37")
 compare("2,2,2", 3, 3, "16", "-v", "2")
-compare("[2]*4", 4, 4, "16", "--survey")
+compare("[2]*4", 4, 4, "16", "--guesses", "0")
 base = run("-c", "-r", "[2]*4", "16", "--f4", "--json").stdout
 direct = json.loads(base)["direct_comparison"]
 # Independent values from paper/f4_estimate-v3.py's direct_comparison.
@@ -68,4 +68,37 @@ run("-c", "-r", "[2]*4", "16", "--f4", "--vardeg", ok=False)
 assert "-c -r" in run("--f4", "--help").stdout
 assert run("--f4-estimate", "4", "4", "16", "2.37", "--json").stdout == run(
     "--f4-estimate", "4", "4", "16", "--omega", "2.37", "--json").stdout
-print("F4 random-spec CLI equivalence, options, and rejection checks passed")
+# v5 automatically reduces dimension-matched and non-catalogue inputs alike.
+for n in (119, 120):
+    report = json.loads(run("-c", "-r", "[2]*45", "-n", str(n), "256", "--f4", "--json").stdout)
+    assert report["core"] == 44 and report["reduction"] == "Thomae-Wolf"
+    assert abs(report["best"]["log2_upper_field_ops"] - 128.96483593058892) < 1e-9
+    assert "5.4" not in report["methods"]
+fixed = json.loads(run("--f4-estimate", "20", "8", "16", "--hashimoto", "1", "--guesses", "0", "--json").stdout)
+assert fixed["core"] == 7 and fixed["reduction"] == "Hashimoto"
+assert fixed["best"]["auxiliary"] == [[1, 8]]
+auto = json.loads(run("--f4-estimate", "40", "12", "31", "--hashimoto", "auto", "--json").stdout)
+assert auto["core"] == 9 and auto["best"]["auxiliary"] == [[3, 10], [2, 1]]
+assert abs(auto["best"]["log2_upper_field_ops"] - 27.22893065307325) < 1e-9
+assert abs(auto["best"]["log2_lower_field_ops"] - 22.72814071679069) < 1e-9
+assert abs(auto["direct_comparison"]["log2_upper_field_ops"] - 29.289548183885202) < 1e-9
+aux_details = run("--f4-estimate", "40", "12", "31", "--hashimoto", "auto", "-v", "3").stdout
+assert "reduction auxiliary" in aux_details and aux_details.count("matches Upper") == 2
+shared = json.loads(run("--f4-estimate", "20", "8", "16", "--shared-trace", "--json").stdout)
+assert list(shared["methods"]) == ["5.3"] and shared["best"]["guesses"] == 1
+partition = json.loads(run("--f4-estimate", "45", "40", "256", "--partition", "5,1",
+                          "--linearizations", "4", "--json").stdout)
+assert partition["core"] is None and partition["direct_comparison"] is None
+assert partition["best"]["residual"] == [1, 35]
+assert "1  uov-Ip" in run("--f4-estimate", "--list-paper").stdout
+assert "PASS" in run("--f4-estimate", "--check-paper", "1").stdout
+for flags in (("--hashimoto", "0"), ("--hashimoto", "4"), ("--guesses", "4"),
+              ("--shared-trace", "--guesses", "0"), ("--partition", "1"),
+              ("--partition", "2,1", "--hashimoto", "auto"),
+              ("--partition", "2,1", "--linearizations", "0,0"),
+              ("--linearizations", "0"), ("--generic",), ("--survey",), ("--paper-only",)):
+    run("--f4-estimate", "4", "4", "16", *flags, ok=False)
+run("--f4-estimate", "--check-paper", "0", ok=False)
+run("--f4-estimate", "--check-paper", "1", "--hashimoto", "auto", ok=False)
+run("--f4-estimate", "4", "--list-paper", ok=False)
+print("F4 CLI equivalence, v5 reductions, route controls, and paper checks passed")

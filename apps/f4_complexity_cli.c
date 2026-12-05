@@ -33,11 +33,15 @@ static void usage(FILE *f, const char *prog)
           "  -c -r ... --f4 uses quadratic degree lists; -n defaults to their count.\n"
           "  This form requires q and does not generate polynomials; --seed is ignored.\n"
           "  s0, q and omega may be omitted from the end of --f4-estimate.\n"
-          "  Defaults: s0=n0, q=256, omega=2.81, generic model.\n"
+          "  Defaults: s0=n0, q=256, omega=2.81, automatic Thomae-Wolf reduction.\n"
           "  -w, --omega VALUE     Matrix exponent in [2,3].\n"
-          "  --generic             Generic systems (default).\n"
-          "  --survey              Enable application-table dimension presets.\n"
-          "  --paper-only          Only the published application-table route.\n"
+          "  --hashimoto A|auto    Select a reduction, or search admissible Hashimoto cores.\n"
+          "  --partition A0,A1,.. Price only the specified partition.\n"
+          "  --linearizations B0,B1,..  Partition linearizations (default zero).\n"
+          "  --guesses K          Fix the core guess count instead of searching.\n"
+          "  --shared-trace       One-guess shared traces on the core or partition terminal.\n"
+          "  --list-paper         List numbered main-table cases.\n"
+          "  --check-paper [ID ..] Verify selected paper cases, or all if no IDs.\n"
           "  -v, --verbosity 0..3  Upper only / summary / matrices / costs.\n"
           "  --json                Machine-readable report.\n"
           "  --time                Elapsed estimation/report time and process peak RSS\n"
@@ -138,13 +142,73 @@ static int quadratic_count(const char *p, slong *out)
         p++;
     }
 }
+static slong *integer_list(const char *text, slong *count)
+{
+    *count = 0;
+    size_t capacity = 1;
+    for (const char *p=text; *p; p++) if (*p == ',') capacity++;
+    slong *values = flint_malloc(capacity*sizeof(slong));
+    const char *p = text;
+    while (*p) {
+        char *end;
+        errno = 0;
+        long x = strtol(p,&end,10);
+        if (errno || end == p) break;
+        while (isspace((unsigned char)*end)) end++;
+        if (*end && *end != ',') break;
+        values[(*count)++] = x;
+        if (!*end) return values;
+        p = end+1;
+    }
+    flint_free(values); *count = 0; return NULL;
+}
+static int paper_command(FILE *f, int list, const int *selected, int verbosity)
+{
+    if (list) {
+        fprintf(f,"%3s  %-14s %5s %5s %5s\n","ID","Paper case","n0","s0","q");
+        for (slong id=1;id<=f4_paper_count();id++) {
+            const f4_paper_case_t *c = f4_paper_case(id);
+            fprintf(f,"%3ld  %-14s %5ld %5ld %5lu\n",id,c->name,c->n,c->s,c->q);
+        }
+        return 0;
+    }
+    int passed = 1;
+    if (verbosity) fputs("Paper results at omega=2.81; log2 field operations (gate equivalents in parentheses).\n",f);
+    for (slong id=1;id<=f4_paper_count();id++) if (selected[id-1]) {
+        const f4_paper_case_t *c = f4_paper_case(id);
+        f4_options_t opt = {.n=c->n,.s=c->s,.omega=2.81,.scope=F4_PAPER_ONLY};
+        fmpz_t q; fmpz_init_set_ui(q,c->q);
+        char error[256];
+        f4_report_t *report = f4_estimate(q,&opt,error,sizeof(error));
+        fmpz_clear(q);
+        if (!report) { fprintf(f,"%ld: %s\n",id,error); passed=0; continue; }
+        const f4_route_t *r = f4_survey_best(report);
+        double logq=log2((double)c->q), gates=log2(2*logq*logq+logq);
+        int matches = fabs(r->lower+gates-c->lower_gates) <= .005+1e-10 &&
+                      fabs(r->upper+gates-c->upper_gates) <= .005+1e-10 && r->guesses == c->guesses;
+        fprintf(f,"%3ld  %-14s Lower %.4f (%.2f)  Upper %.4f (%.2f)  k_out=%ld  %s\n",
+                id,c->name,r->lower,r->lower+gates,r->upper,r->upper+gates,r->guesses,matches ? "PASS" : "FAIL");
+        if (!matches) {
+            fprintf(f,"     Expected gate equivalents: Lower=%.2f, Upper=%.2f, k_out=%ld\n",
+                    c->lower_gates,c->upper_gates,c->guesses);
+            passed = 0;
+        }
+        if (verbosity >= 2) f4_report_print(f,report,verbosity,0);
+        f4_report_free(report); fflush(f);
+    }
+    return !passed;
+}
 int drsolve_f4_cli_main(int argc, char **argv)
 {
     const char *pos[4], *output = NULL, *omega_arg = NULL;
-    int np = 0, verbosity = 1, json = 0, scope_seen = 0, marker = 0, timing = 0;
+    int np = 0, verbosity = 1, json = 0, marker = 0, timing = 0;
     int random_form = 0, comp = 0, random = 0, seed_seen = 0;
     slong variables = 0;
-    f4_options_t opt = {.omega = 2.81, .scope = F4_GENERIC};
+    const char *partition_arg = NULL, *linear_arg = NULL;
+    int list_paper = 0, check_paper = 0;
+    int paper_ids[f4_paper_count()];
+    memset(paper_ids,0,sizeof(paper_ids));
+    f4_options_t opt = {.omega = 2.81, .scope = F4_AUTO};
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
         if (!strcmp(arg, "--f4")) {
@@ -190,14 +254,36 @@ int drsolve_f4_cli_main(int argc, char **argv)
             timing = 1;
             continue;
         }
-        if (!strcmp(arg, "--generic") || !strcmp(arg, "--survey") || !strcmp(arg, "--paper-only")) {
-            if (scope_seen++) {
-                fputs("Error: choose one of --generic, --survey or --paper-only.\n", stderr);
-                return 2;
+        if (!strcmp(arg,"--hashimoto")) {
+            if (opt.hashimoto || ++i >= argc) goto bad;
+            if (!strcmp(argv[i],"auto")) opt.hashimoto = -1;
+            else if (!integer(argv[i],&opt.hashimoto) || opt.hashimoto < 1) goto bad;
+            continue;
+        }
+        if (!strcmp(arg,"--partition") || !strcmp(arg,"--linearizations")) {
+            const char **destination = !strcmp(arg,"--partition") ? &partition_arg : &linear_arg;
+            if (*destination || ++i >= argc) goto bad;
+            *destination = argv[i]; continue;
+        }
+        if (!strcmp(arg,"--guesses")) {
+            if (opt.guesses_given++ || ++i >= argc || !integer(argv[i],&opt.guesses) || opt.guesses < 0) goto bad;
+            continue;
+        }
+        if (!strcmp(arg,"--shared-trace")) { opt.shared_trace = 1; continue; }
+        if (!strcmp(arg,"--list-paper")) {
+            if (list_paper || check_paper) goto bad;
+            list_paper = 1; continue;
+        }
+        if (!strcmp(arg,"--check-paper")) {
+            if (list_paper || check_paper) goto bad;
+            check_paper = 1;
+            int any = 0;
+            while (i+1 < argc && argv[i+1][0] != '-') {
+                slong id;
+                if (!integer(argv[++i],&id) || !f4_paper_case(id)) goto bad;
+                paper_ids[id-1] = 1; any = 1;
             }
-            opt.scope = !strcmp(arg, "--generic")
-                            ? F4_GENERIC
-                            : !strcmp(arg, "--survey") ? F4_SURVEY : F4_PAPER_ONLY;
+            if (!any) for (slong j=0;j<f4_paper_count();j++) paper_ids[j]=1;
             continue;
         }
         const char *value = NULL;
@@ -235,6 +321,23 @@ int drsolve_f4_cli_main(int argc, char **argv)
             goto bad;
         pos[np++] = arg;
     }
+    if (list_paper || check_paper) {
+        if (np || comp || random || variables || seed_seen || omega_arg || json ||
+            opt.hashimoto || partition_arg || linear_arg || opt.guesses_given || opt.shared_trace ||
+            (marker && random_form)) {
+            fputs("Error: paper commands replace dimensions and use fixed route settings; JSON is not supported.\n",stderr);
+            return 2;
+        }
+        FILE *f = output ? fopen(output,"w") : stdout;
+        if (!f) { perror(output); return 1; }
+        double start = timing ? monotonic_seconds() : 0;
+        int result = paper_command(f,list_paper,paper_ids,verbosity);
+        if (ferror(f)) result = 1;
+        if (output ? fclose(f) : fflush(f)) result = 1;
+        if (timing) fprintf(stderr,"Time: %.6f s\nMemory: %.3f MiB (process peak RSS)\n",
+                            monotonic_seconds()-start,drsolve_peak_memory_mib());
+        return result;
+    }
     const char *q_arg = NULL;
     if (random_form) {
         if (marker || !comp || !random || np != 2) {
@@ -267,9 +370,18 @@ int drsolve_f4_cli_main(int argc, char **argv)
         fmpz_clear(q);
         goto bad;
     }
+    slong linear_count = 0;
+    slong *partition = partition_arg ? integer_list(partition_arg,&opt.blocks) : NULL;
+    slong *linear = linear_arg ? integer_list(linear_arg,&linear_count) : NULL;
+    if ((partition_arg && !partition) || (linear_arg && (!linear || !partition || linear_count != opt.blocks-1))) {
+        fputs("Error: use comma-separated integers; linearizations require one fewer entry than partition blocks.\n",stderr);
+        flint_free(partition); flint_free(linear); fmpz_clear(q); return 2;
+    }
+    opt.partition = partition; opt.linearizations = linear;
     char error[256];
     double started = timing ? monotonic_seconds() : 0.0;
     f4_report_t *report = f4_estimate(q, &opt, error, sizeof(error));
+    flint_free(partition); flint_free(linear);
     fmpz_clear(q);
     if (!report) {
         fprintf(stderr, "Error: %s.\n", error);
