@@ -3,7 +3,8 @@
 
 static const char *method_name(int equation)
 {
-    static const char *names[] = {"Square F4", "Hybrid F4", "Shared-trace F4", "Partitioned F4"};
+    if (!equation) return "Direct affine F4";
+    static const char *names[] = {"Square F4 (learn + replay)", "Hybrid F4", "Shared-trace F4", "Partitioned F4"};
     return names[equation - 1];
 }
 static void number(FILE *f, double x)
@@ -19,8 +20,11 @@ static void route_json(FILE *f, Model *m, const f4_route_t *r)
         fputs("null", f);
         return;
     }
-    fprintf(f, "{\"equation\":\"5.%d\",\"guesses\":%ld,\"k_out\":%ld,", r->equation, r->guesses,
-            r->guesses);
+    if (r->equation)
+        fprintf(f, "{\"equation\":\"5.%d\",", r->equation);
+    else
+        fputs("{\"equation\":\"direct\",", f);
+    fprintf(f, "\"guesses\":%ld,\"k_out\":%ld,", r->guesses, r->guesses);
     fprintf(
         f,
         "\"log2_field_ops\":%.17g,\"log2_upper_field_ops\":%.17g,\"log2_lower_field_ops\":%.17g,",
@@ -53,6 +57,12 @@ static double ledger_total(Model *m)
 void f4_report_print(FILE *f, f4_report_t *m, int verbosity, int json)
 {
     const f4_route_t *best = f4_best(m);
+    f4_route_t comparison = {0};
+    if ((verbosity || json) && !(m->opt.scope == F4_PAPER_ONLY && best->blocks)) {
+        Price p = f4_direct_price(m, m->core);
+        comparison = (f4_route_t){.available = 1, .core = m->core,
+                                 .upper = p.upper, .lower = p.lower};
+    }
     if (verbosity >= 2)
         f4_route_diagnostics(m, best);
     if (json) {
@@ -75,6 +85,8 @@ void f4_report_print(FILE *f, f4_report_t *m, int verbosity, int json)
             }
         fputs("},\"best\":", f);
         route_json(f, m, best);
+        fputs(",\"direct_comparison\":", f);
+        route_json(f, m, comparison.available ? &comparison : NULL);
         fputs(",\"survey_best\":", f);
         route_json(f, m, f4_survey_best(m));
         fprintf(f, ",\"skipped_two_block\":%s", m->skipped ? "true" : "false");
@@ -115,15 +127,21 @@ void f4_report_print(FILE *f, f4_report_t *m, int verbosity, int json)
     if (strstr(m->reduction, "square slice"))
         fputs("Square-core pricing assumes one successful specialization of surplus variables.\n",
               f);
-    fprintf(f, "%-22s %12s %12s %8s\n", "Method", "F4 (Lower)", "F4 (Upper)", "k_out");
-    fputs("                                     [log2 field operations]\n", f);
-    for (int i = 1; i <= 4; i++) {
-        const f4_route_t *r = f4_method(m, i);
+    fprintf(f, "%-28s %12s %12s %8s\n", "Method", "F4 (Lower)", "F4 (Upper)", "k_out");
+    fputs("                                           [log2 field operations]\n", f);
+    const int order[] = {0, 1, 2, 3, 4};
+    for (int index = 0; index < 5; index++) {
+        int i = order[index];
+        const f4_route_t *r = i ? f4_method(m, i) :
+                                comparison.available ? &comparison : NULL;
         if (!r)
             continue;
-        fprintf(f, "%-22s %12.4f %12.4f %8ld  (5.%d)\n", method_name(i), r->lower, r->upper,
-                r->guesses, i);
-        if (r->blocks) {
+        fprintf(f, "%-28s %12.4f %12.4f %8ld", method_name(i), r->lower, r->upper,
+                r->guesses);
+        if (verbosity >= 2 && i)
+            fprintf(f, "  (5.%d)", i);
+        fputc('\n', f);
+        if (verbosity >= 2 && r->blocks) {
             fputs("  a=(", f);
             for (slong j = 0; j < r->blocks; j++)
                 fprintf(f, "%s%ld", j ? "," : "", r->partition[j]);
@@ -138,12 +156,16 @@ void f4_report_print(FILE *f, f4_report_t *m, int verbosity, int json)
     }
     if (m->skipped)
         fputs("Skipped two-block candidate: terminal dimensions outside both F4 budgets.\n", f);
-    fprintf(f,
-            "Lowest Upper among explored routes: %s (5.%d), 2^%.4f field operations (2^%.4f gate "
-            "equivalents).\n",
-            method_name(best->equation), best->equation, best->upper, best->upper + m->gates);
-    if (verbosity >= 2) {
-        fputs("\nUpper matrix budgets (all sizes and costs in log2).\n", f);
+    fprintf(f, "Lowest Upper among explored routes: %s", method_name(best->equation));
+    if (verbosity >= 2)
+        fprintf(f, " (5.%d)", best->equation);
+    fprintf(f, ", 2^%.4f field operations (2^%.4f gate equivalents).\n",
+            best->upper, best->upper + m->gates);
+    for (int detail = 0; verbosity >= 2 && detail < 1 + comparison.available; detail++) {
+        const f4_route_t *shown = detail ? &comparison : best;
+        if (detail) f4_route_diagnostics(m, shown);
+        fprintf(f, "\nUpper matrix budgets for %s (all sizes and costs in log2).\n",
+                method_name(shown->equation));
         fputs("Dense storage envelope = (reducers + targets)*columns*ceil(log2(q)) bits.\n", f);
         fputs("Repeated calls are sequential; pools are excluded from explicit-batch peaks.\n", f);
         fmpz_t qm1;
@@ -173,6 +195,6 @@ void f4_report_print(FILE *f, f4_report_t *m, int verbosity, int json)
             fputs("  Explicit-batch peaks do not cover pooled phases.\n", f);
         double total = ledger_total(m);
         fprintf(f, "  Ledger total: %.10f log2 field operations (%s Upper).\n", total,
-                fabs(total - best->upper) < 1e-8 ? "matches" : "DOES NOT MATCH");
+                fabs(total - shown->upper) < 1e-8 ? "matches" : "DOES NOT MATCH");
     }
 }

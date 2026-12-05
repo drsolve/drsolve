@@ -4,6 +4,7 @@
 
 ## Contents
 
+- [0.6.4](#v064)
 - [0.6.3](#v063)
 - [0.6.2](#v062)
 - [0.6.1](#v061)
@@ -13,6 +14,12 @@
 - [0.3.x](#v03)
 - [0.2.x](#v02)
 - [0.1.x and 0.0.x](#early)
+
+<a id="v064"></a>
+## 0.6.4
+
+- Use quotient/Bezoutian construction by default for supported quadratic systems, with Dixon fallback.
+- Integrate the F4 complexity estimation method from [IACR ePrint 2026/3150](https://eprint.iacr.org/2026/3150), available via `--f4-estimate` and `-c -r "[2]*40" -n 45 256 --f4`.
 
 <a id="v063"></a>
 ## 0.6.3

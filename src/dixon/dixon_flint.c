@@ -7075,7 +7075,7 @@ static int dixon_select_construction(unified_mpoly_struct *result, unified_mpoly
     *method = dixon_grid_step1_method(inputs, m, npars);
     if (*method != DET_METHOD_GRID && dixon_try_bezout_fast(result, polys, m, npars))
         return 1;
-    if (g_dixon_mq_quotient > 0 || (*method != DET_METHOD_GRID &&
+    if (g_dixon_mq_quotient > 0 || (dixon_global_method_step1 == -1 &&
         !g_dixon_mq_step1_pencil && !g_dixon_mq_step1_simplex))
         return dixon_try_mq_quotient_resultant(result, polys, m, npars);
     return 0;

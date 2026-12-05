@@ -1469,3 +1469,7 @@ dixon-rank-predictor: $(BUILD_DIR)/dixon_rank_predictor
 
 $(BUILD_DIR)/dixon_rank_predictor: $(SRC_DIR)/dixon/dixon_rank_predictor_cli.c $(BUILD_DIR)/dixon/dixon_rank_predictor.o $(BUILD_DIR)/dixon/dixon_exterior.o
 	$(CC) $(ALL_CFLAGS) -o $@ $^ $(FLINT_LIBS) -lgmp $(RPATH_FLAGS) $(LDFLAGS)
+
+.PHONY: test-f4-cli
+test-f4-cli: $(DIXON_TARGET)
+	python3 $(SRC_DIR)/test/cli/f4_cli_test.py ./$(DIXON_TARGET)

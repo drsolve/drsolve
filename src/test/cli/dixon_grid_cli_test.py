@@ -24,8 +24,12 @@ with tempfile.TemporaryDirectory() as tmp:
     for degrees in ("[2]*4", "[2,3,2,3]", "[2]*5"):
         case = random_system(degrees)
         auto_log, auto = run(*case)
+        grid_log, grid = run(*case, "--step1", "grid")
+        assert (quotient in auto_log) == (degrees != "[2,3,2,3]"), auto_log
+        assert eliminant(auto) == eliminant(grid)
+        assert sampled in run(*case, "--no-quotient")[0]
         minor_log, minor = run(*case, "--step1", "0")
-        assert sampled in auto_log and sampled not in minor_log
+        assert sampled in grid_log and sampled not in minor_log
         assert "Determinant method: minor expansion" in minor_log
         assert eliminant(auto) == eliminant(minor)
     case = random_system("[2]*3")
@@ -33,7 +37,9 @@ with tempfile.TemporaryDirectory() as tmp:
     assert sampled in run(*case, "--step1", "grid")[0]
     case = random_system("[2]*4")
     assert quotient in run(*case, "--quotient")[0]
-    assert sampled in run(*case, "-s")[0]
+    assert quotient in run(*case, "-s")[0]
+    assert sampled in run(*case, "-s", "--step1", "grid")[0]
+    assert sampled in run(*case, "-s", "--no-quotient")[0]
     assert sampled not in run(*case, "--solver", "quotient")[0]
     case = random_system("[2]*4", 7)
     assert quotient in run(*case)[0]

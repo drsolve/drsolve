@@ -440,14 +440,14 @@ footer {
   </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:-5px;">
   <span style="background:#eee;color:#111;border:1px solid #d1d5db;padding:10px 10px;border-radius:6px;font-weight:bold;font-size:14px;margin-right:4px;">
-    <a href="#" onclick="showPage('downloads');return false;" style="text-decoration:none; color:inherit; display:inline-block;">Download v0.6.3</a>
+    <a href="#" onclick="showPage('downloads');return false;" style="text-decoration:none; color:inherit; display:inline-block;">Download v0.6.4</a>
   </span>
   <span style="width:1px;height:30px;background:#ddd;display:inline-block;margin:0 2px;"></span>
 
-  <a class="btn" href="https://github.com/drsolve/drsolve/archive/refs/tags/v0.6.3.tar.gz" style="background:#333;color:#fff;border:1px solid #333;">Source Code</a>
-  <a class="btn btn-outline" href="https://github.com/drsolve/drsolve/releases/download/v0.6.3/drsolve-0.6.3-linux-x86_64.zip">Linux Binary</a>
-  <a class="btn btn-outline" href="https://github.com/drsolve/drsolve/releases/download/v0.6.3/drsolve-0.6.3-macos26.7-arm64.zip">macOS Binary</a>
-  <a class="btn btn-outline" href="https://github.com/drsolve/drsolve/releases/download/v0.6.3/drsolve-0.6.3-windows-x86_64.zip">Windows GUI</a>
+  <a class="btn" href="https://github.com/drsolve/drsolve/archive/refs/tags/v0.6.4.tar.gz" style="background:#333;color:#fff;border:1px solid #333;">Source Code</a>
+  <a class="btn btn-outline" href="https://github.com/drsolve/drsolve/releases/download/v0.6.4/drsolve-0.6.4-linux-x86_64.zip">Linux Binary</a>
+  <a class="btn btn-outline" href="https://github.com/drsolve/drsolve/releases/download/v0.6.4/drsolve-0.6.4-macos26.7-arm64.zip">macOS Binary</a>
+  <a class="btn btn-outline" href="https://github.com/drsolve/drsolve/releases/download/v0.6.4/drsolve-0.6.4-windows-x86_64.zip">Windows GUI</a>
     </div>
 </div>
 
@@ -635,14 +635,16 @@ Total complexity (log2): 33.549230</pre>
 
     <h3>F4 complexity estimation for MQ systems</h3>
     <p>
-      <code>--f4-estimate n0 s0 q</code> estimates F4 matrix work for multivariate quadratic (MQ) systems.
+      <code>--f4-estimate n0 s0 q</code> estimates F4 matrix work for multivariate quadratic (MQ) systems,
+      integrating the method from <a href="https://eprint.iacr.org/2026/3150" target="_blank" rel="noopener noreferrer">IACR ePrint 2026/3150</a>.
       <code>n0</code> is the number of variables, <code>s0</code> the number of quadratic equations,
       and <code>q</code> the finite field order (<code>n0 &gt;= s0 &gt;= 1</code>).
       Trailing <code>s0</code> and <code>q</code> default to <code>n0</code> and <code>256</code>; the default model is generic.
     </p>
     <div class="code-block">
       <button class="copy-btn" onclick="copyPre(this)">copy</button>
-      <pre>./drsolve --f4-estimate <span class="num">32 32 256</span> --omega <span class="num">2.81</span> --time</pre>
+      <pre>./drsolve --f4-estimate <span class="num">32 32 256</span> --omega <span class="num">2.81</span> --time
+./drsolve -c -r <span class="str">"[2]*40"</span> -n <span class="num">45 256</span> --f4</pre>
     </div>
     <p>
       <code>--time</code> reports elapsed time and process peak memory on stderr.
@@ -1080,6 +1082,24 @@ make help</pre>
   <h1>Downloads</h1>
   <p class="subtitle">Source archives and binaries for each <a href="https://github.com/drsolve/drsolve/releases" target="_blank" rel="noopener noreferrer">release</a>. 
     Build instructions are on the <a href="#" onclick="showPage('install');return false;">Install</a> page.</p>
+  <!-- v0.6.4 -->
+  <div style="border:1px solid #ddd;border-radius:6px;padding:24px;margin-bottom:20px;">
+    <div style="display:flex;align-items:baseline;gap:12px;margin-bottom:4px;flex-wrap:wrap;">
+      <h2 style="margin:0;">v0.6.4</h2>
+      <span style="font-size:13px;color:#888;font-family:monospace;">2026-12-05</span>
+    </div>
+    <ul style="list-style:none;font-size:14px;color:#333;margin-bottom:20px;display:flex;flex-direction:column;gap:6px;">
+      <li>- Use quotient/Bezoutian construction by default for supported quadratic systems, with Dixon fallback.</li>
+      <li>- Integrate the F4 complexity estimation method from <a href="https://eprint.iacr.org/2026/3150" target="_blank" rel="noopener noreferrer">IACR ePrint 2026/3150</a>, via <code>--f4-estimate</code> or <code>-c -r ... --f4</code>.</li>
+    </ul>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;">
+      <a class="btn" href="https://github.com/drsolve/drsolve/archive/refs/tags/v0.6.4.tar.gz"> Source code (.tar.gz)</a>
+      <a class="btn" href="https://github.com/drsolve/drsolve/archive/refs/tags/v0.6.4.zip"> Source code (.zip)</a>
+      <a class="btn btn-outline" href="https://github.com/drsolve/drsolve/releases/download/v0.6.4/drsolve-0.6.4-linux-x86_64.zip"> Binary (.zip, Linux x86_64)</a>
+      <a class="btn btn-outline" href="https://github.com/drsolve/drsolve/releases/download/v0.6.4/drsolve-0.6.4-macos26.7-arm64.zip"> Binary (.zip, MacOS arm64)</a>
+      <a class="btn btn-outline" href="https://github.com/drsolve/drsolve/releases/download/v0.6.4/drsolve-0.6.4-windows-x86_64.zip"> Binary (.zip, Windows x86_64)</a>
+    </div>
+  </div>
   <!-- v0.6.3 -->
   <div style="border:1px solid #ddd;border-radius:6px;padding:24px;margin-bottom:20px;">
     <div style="display:flex;align-items:baseline;gap:12px;margin-bottom:4px;flex-wrap:wrap;">

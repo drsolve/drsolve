@@ -124,6 +124,34 @@ static Row narrow_square(Model *m, Row r)
     r.assembly = A(r.mass, M(r.n, r.length));
     return r;
 }
+Price f4_direct_price(Model *m, slong n)
+{
+    Mark start = f4_arena_mark(m->a);
+    Budget *affine = f4_budget_new(m, n, n, 0);
+    Row input = input_row(m, n, n, 0);
+    double initial = f4_row_cost(m, input);
+    Price price = {initial, initial};
+    f4_diagnostic(m, "input", 2, input, initial, 0);
+    for (slong d = 3; d < n + 3; d++) {
+        Mark phase = f4_arena_mark(m->a);
+        Z rank = affine->generators.v[d];
+        Row full = f4_refined_batch(m, affine, d, rank);
+        if (nz(full.n)) {
+            Z selected;
+            f4_sparse_parts(m, affine, d, full.mass, full.n, full.length, rank,
+                            &full.mass, &full.updates, &selected);
+            full.assembly = A(full.mass, M(full.n, full.length));
+            full.seeds = f4_opening_seeds(m, n, n, d);
+            double cost = f4_row_cost(m, full);
+            price.upper = f4_logadd(price.upper, cost);
+            price.lower = f4_logadd(price.lower, f4_row_cost(m, narrow_square(m, full)));
+            f4_diagnostic(m, "opening", d, full, cost, 0);
+        }
+        f4_arena_rewind(m->a, phase);
+    }
+    f4_arena_rewind(m->a, start);
+    return price;
+}
 void f4_square_price(Model *m, slong n, double out[4])
 {
     Cache *cache = cached(m, 1, n, n, 0);

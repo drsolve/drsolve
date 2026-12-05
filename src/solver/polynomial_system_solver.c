@@ -2455,7 +2455,7 @@ static int quotient_square_mq(char **polys, slong count,
         g_field_equation_reduction || g_field_equation_final_only) return 0;
     if (solver_method == POLYNOMIAL_SOLVER_AUTO && g_dixon_mq_quotient <= 0 &&
         (g_dixon_mq_step1_pencil || g_dixon_mq_step1_simplex ||
-         dixon_grid_default_for_quadrics(n, fq_nmod_ctx_prime(field)))) return 0;
+         dixon_global_method_step1 != -1)) return 0;
     slong bits=1;
     while ((UWORD(1)<<bits) <= (ulong)((n+1)/2)) bits++;
     if (bits*n > 64) return 0;

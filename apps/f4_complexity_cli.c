@@ -3,6 +3,7 @@
 #include "f4_complexity_cli.h"
 #include "drsolve_memory.h"
 #include <errno.h>
+#include <ctype.h>
 #include <limits.h>
 #include <math.h>
 #include <stdlib.h>
@@ -26,9 +27,12 @@ static double monotonic_seconds(void)
 static void usage(FILE *f, const char *prog)
 {
     fprintf(f, "Usage: %s --f4-estimate n0 s0 q [omega] [options]\n", prog);
+    fprintf(f, "       %s -c -r DEGREES [-n N] q --f4 [options]\n", prog);
     fputs("  F4 complexity estimates for multivariate quadratic (MQ) systems.\n"
           "  n0: number of variables; s0: number of quadratic equations; q: finite field order.\n"
-          "  s0, q and omega may be omitted from the end.\n"
+          "  -c -r ... --f4 uses quadratic degree lists; -n defaults to their count.\n"
+          "  This form requires q and does not generate polynomials; --seed is ignored.\n"
+          "  s0, q and omega may be omitted from the end of --f4-estimate.\n"
           "  Defaults: s0=n0, q=256, omega=2.81, generic model.\n"
           "  -w, --omega VALUE     Matrix exponent in [2,3].\n"
           "  --generic             Generic systems (default).\n"
@@ -82,13 +86,93 @@ static int field_order(fmpz_t q, const char *s)
         fmpz_pow_ui(q, q, (ulong)k);
     return ok;
 }
+/* Count the ordinary random-input degree grammar without materializing a list.
+ * Every entry must be quadratic; malformed or overflowing counts are rejected. */
+static void skip_space(const char **p)
+{
+    while (isspace((unsigned char)**p)) (*p)++;
+}
+static int positive_count(const char **p, slong *out)
+{
+    skip_space(p);
+    if (!isdigit((unsigned char)**p)) return 0;
+    char *end;
+    errno = 0;
+    long value = strtol(*p, &end, 10);
+    if (errno || value < 1) return 0;
+    *p = end;
+    *out = value;
+    return 1;
+}
+static int quadratic_count(const char *p, slong *out)
+{
+    slong total = 0;
+    for (;;) {
+        skip_space(&p);
+        slong block = 0, repeat = 1, degree;
+        if (*p == '[') {
+            p++;
+            for (;;) {
+                if (!positive_count(&p, &degree) || degree != 2 || block == LONG_MAX)
+                    return 0;
+                block++;
+                skip_space(&p);
+                if (*p != ',') break;
+                p++;
+            }
+            if (*p++ != ']') return 0;
+            skip_space(&p);
+            if (*p == '*') {
+                p++;
+                if (!positive_count(&p, &repeat)) return 0;
+            }
+        } else {
+            if (!positive_count(&p, &degree) || degree != 2) return 0;
+            block = 1;
+        }
+        if (block > (LONG_MAX - total) / repeat) return 0;
+        total += block * repeat;
+        skip_space(&p);
+        if (!*p) { *out = total; return 1; }
+        if (*p != ',' && *p != '+') return 0;
+        p++;
+    }
+}
 int drsolve_f4_cli_main(int argc, char **argv)
 {
     const char *pos[4], *output = NULL, *omega_arg = NULL;
     int np = 0, verbosity = 1, json = 0, scope_seen = 0, marker = 0, timing = 0;
+    int random_form = 0, comp = 0, random = 0, seed_seen = 0;
+    slong variables = 0;
     f4_options_t opt = {.omega = 2.81, .scope = F4_GENERIC};
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
+        if (!strcmp(arg, "--f4")) {
+            if (random_form++) goto bad;
+            continue;
+        }
+        if (!strcmp(arg, "-c") || !strcmp(arg, "--comp") || !strcmp(arg, "--complexity")) {
+            comp = 1;
+            continue;
+        }
+        if (!strcmp(arg, "-r") || !strcmp(arg, "--random")) {
+            random = 1;
+            continue;
+        }
+        if (!strcmp(arg, "-n") || !strcmp(arg, "--nvars") || !strcmp(arg, "--num-vars")) {
+            if (variables || ++i >= argc || !integer(argv[i], &variables) || variables < 1)
+                goto bad;
+            continue;
+        }
+        if (!strcmp(arg, "--seed")) {
+            if (++i >= argc || !*argv[i] || *argv[i] == '-') goto bad;
+            char *end;
+            errno = 0;
+            strtoul(argv[i], &end, 10);
+            if (errno || *end) goto bad;
+            seed_seen = 1;
+            continue;
+        }
         if (!strcmp(arg, "--f4-estimate")) {
             if (marker++)
                 goto bad;
@@ -151,24 +235,35 @@ int drsolve_f4_cli_main(int argc, char **argv)
             goto bad;
         pos[np++] = arg;
     }
-    if (!np) {
-        usage(stdout, argv[0]);
-        return 0;
+    const char *q_arg = NULL;
+    if (random_form) {
+        if (marker || !comp || !random || np != 2) {
+            fputs("Error: --f4 requires -c -r DEGREES [-n N] q; it selects estimation, not F4 solving.\n", stderr);
+            return 2;
+        }
+        if (!quadratic_count(pos[0], &opt.s)) {
+            fputs("Error: --f4 requires a valid degree list containing only degree 2.\n", stderr);
+            return 2;
+        }
+        opt.n = variables ? variables : opt.s;
+        q_arg = pos[1];
+    } else {
+        if (comp || random || variables || seed_seen) goto bad;
+        if (!np) { usage(stdout, argv[0]); return 0; }
+        if (!integer(pos[0], &opt.n)) goto bad;
+        opt.s = opt.n;
+        if (np > 1 && !integer(pos[1], &opt.s)) goto bad;
+        if (np > 3 && omega_arg) {
+            fputs("Error: specify omega once, positionally or with --omega.\n", stderr);
+            return 2;
+        }
+        if (np > 3) omega_arg = pos[3];
+        q_arg = np > 2 ? pos[2] : "256";
     }
-    if (!integer(pos[0], &opt.n))
-        goto bad;
-    opt.s = opt.n;
-    if (np > 1 && !integer(pos[1], &opt.s))
-        goto bad;
-    if (np > 3 && omega_arg) {
-        fputs("Error: specify omega once, positionally or with --omega.\n", stderr);
-        return 2;
-    }
-    if ((omega_arg || np > 3) && !exponent(omega_arg ? omega_arg : pos[3], &opt.omega))
-        goto bad;
+    if (omega_arg && !exponent(omega_arg, &opt.omega)) goto bad;
     fmpz_t q;
     fmpz_init(q);
-    if (!field_order(q, np > 2 ? pos[2] : "256")) {
+    if (!field_order(q, q_arg)) {
         fmpz_clear(q);
         goto bad;
     }

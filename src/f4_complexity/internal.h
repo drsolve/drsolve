@@ -179,6 +179,7 @@ Price f4_assignment_price(Model *, slong, slong);
 /* Return zero on a cutoff. Only complete results enter the price caches. */
 int f4_bounded_assignment(Model *, slong, slong, double, double *);
 void f4_square_price(Model *, slong, double[4]);
+Price f4_direct_price(Model *, slong);
 Price f4_shared_price(Model *, slong, int);
 int f4_bounded_shared(Model *, slong, int, double, Price *);
 double f4_wxl(Model *, slong, slong);

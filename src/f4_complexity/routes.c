@@ -431,7 +431,10 @@ void f4_route_diagnostics(Model *m, const f4_route_t *route)
     m->recording = 1;
     m->calls = 0;
     m->stage = NULL;
-    if (route->equation == 1) {
+    if (route->equation == 0) {
+        m->stage = "direct affine";
+        f4_direct_price(m, route->core);
+    } else if (route->equation == 1) {
         double p[4];
         f4_square_price(m, route->core, p);
     } else if (route->equation == 2) {

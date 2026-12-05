@@ -67,12 +67,13 @@ void drsolve_cli_print_usage(const char *prog_name)
     printf("    %s examples/example.dr\n", prog_name);
     printf("    %s examples/example_solve.dr -o solution.dr\n", prog_name);
     printf("OTHER OPTIONS:\n");
+    puts("  -c -r DEGREES [-n N] Q --f4  F4 estimates from quadratic system dimensions");
     puts("  --f4-estimate n0 s0 q  F4 complexity estimates for MQ systems");
     puts("                        n0: variables, s0: quadratic equations, q: finite field order");
     puts("                        See --f4-estimate --help for defaults and options");
     printf("  --method <n>      Determinant method selection (0:Expansion, 1:HNF, 2:Interpolation, 3:Sparse, 4:Bareiss, 5:Fdixon)\n");
     printf("  --step1, --step4  Override the corresponding step (--step1 also accepts grid)\n");
-    printf("  --quotient        Use Dixon quotient / Bezoutian construction (automatic for supported MQ when the structural grid is unavailable)\n");
+    printf("  --quotient        Use Dixon quotient / Bezoutian construction (automatic for supported MQ)\n");
     printf("  --sift            Remove extraneous resultant factors using quotient algebra (finite fields)\n");
     printf("  --threads <num>   Set number of threads for parallel computation\n");
     printf("  --dixon           Use Dixon resultant (default)\n");
@@ -191,7 +192,7 @@ void drsolve_cli_print_full_usage(const char *prog_name)
     puts("                                unlike --solver quotient, does not select solving.");
     puts("                                Alias: --mq-quotient.");
     puts("  --no-quotient                  Disable it (alias --no-mq-quotient).");
-    puts("  Automatic for supported square MQ systems (3+ vars) when the structural grid is unavailable.");
+    puts("  Automatic for supported square MQ systems (3+ vars), ahead of the structural grid.");
     puts("  Explicit --quotient also supports general degrees with one parameter;");
     puts("  rejected inputs or rank/degree checks fall back to Dixon. Samples can use");
     puts("  --threads. Resultant construction has no quotient memory budget.");
@@ -246,6 +247,7 @@ void drsolve_cli_print_full_usage(const char *prog_name)
     printf("    %s -r --vardeg -m 3 \"[2,3]\" 257 --seed 1234\n", prog_name);
     puts("");
     puts("COMPLEXITY AND REDUCTION:");
+    puts("  -c -r DEGREES [-n N] Q --f4   F4 estimates; requires quadratic degrees and n >= m.");
     puts("  --f4-estimate n0 s0 q          F4 complexity estimates for MQ systems.");
     puts("                                n0: variables, s0: quadratic equations, q: finite field order.");
     puts("                                Trailing s0 and q may be omitted.");
@@ -483,7 +485,8 @@ int main(int argc, char *argv[])
         return dr_circuit_cli_main(argc,argv,drsolve_cli_print_version);
 
     for (int i=1;i<argc;i++)
-        if (!strcmp(argv[i], "--f4-estimate")) return drsolve_f4_cli_main(argc,argv);
+        if (!strcmp(argv[i], "--f4-estimate") || !strcmp(argv[i], "--f4"))
+            return drsolve_f4_cli_main(argc,argv);
 
     if (!validate_cli_options(argc, argv)) {
         return 1;
