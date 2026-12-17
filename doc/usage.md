@@ -6,20 +6,27 @@
 
 ## Solving systems
 
-Omitting elimination variables selects solving; `-s` requests it explicitly. `--solver auto|dixon|quotient` both enables solving and selects a backend.
+Omitting elimination variables selects solving; `-s` requests it explicitly. `--solver auto|dixon|quotient|flag` both enables solving and selects a backend.
 
 | Backend | Use |
 | --- | --- |
 | `auto` (default) | Selects a path based on the input |
 | `dixon` | Dixon elimination and back substitution |
 | `quotient` | Finite-field systems with at least as many equations as variables; eligible square MQ systems use Bezoutian construction, while other supported systems use quotient closure |
+| `flag` | Find one verified root or certify absence for eligible square quadratic systems over machine-word prime fields |
 
 `--quotient-max-degree D` and `--quotient-memory MiB` limit quotient closure degree and memory. Both default to 0, meaning no imposed budget. Hitting a budget makes auto fall back to Dixon; explicit quotient mode reports an incomplete solve, not absence of solutions. Nonzero budgets or `--no-quotient` retain closure for square systems. These budgets do not limit the separate quotient resultant construction.
+
+Flag mode tries the input equation and variable order first (variables ordered by first occurrence, or by declared order for random generation). At each level $j$ it sets later variables to zero and checks that projection onto the current variable is squarefree of degree $2^j$. If the initial coordinate flag is nonregular, it automatically adapts via incremental random invertible affine transformations (and prefix specialization on tiny prime fields); use `--no-flag-randomize` or `--flag-retries 0` to enforce strict raw-flag testing, or `--flag-retries N` to adjust the retry budget (default 16).
+
+`--flag-orbit-budget C|auto` sets the maximum orbit length at each proper prefix to $\min(2^j, C\,2^{n-j})$. The default is `auto`, which selects $\min(\max(1, 2^{n-2}), C_{\mathrm{mem}})$ from $(n, p)$ and available RAM; pass a positive integer `C` to impose a stricter orbit cap. An intrinsically singular/degenerate system or an orbit over budget gives an incomplete solve with a nonzero exit status.
 
 For underdetermined systems, `--specialize-vars` fixes selected variables. This solves a chosen slice, not a complete parametric solution set.
 
 ```bash
 ./drsolve --solver quotient "x^2-1, y-x" 257
+./drsolve --solver flag "x^2-2+y, y^2+y+x" 5
+./drsolve --solver flag --flag-orbit-budget 64 -r "[2]*8" 65537 --seed 1234
 ./drsolve --solver auto --quotient-memory 256 "x^2-1, y-x, x*y-1" 257
 ./drsolve -s --specialize-vars "z=0,w=1" "x+z, y+w" 257
 ```

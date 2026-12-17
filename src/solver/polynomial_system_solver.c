@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "polynomial_system_solver.h"
 #include "quotient_solver.h"
+#include "mq_flag.h"
 #include "native_cache.h"
 #include "dixon/dixon_grid.h"
 
@@ -10,6 +11,22 @@ static const slong solver_candidate_print_limit = 10;
 static polynomial_solver_method_t solver_method = POLYNOMIAL_SOLVER_AUTO;
 static slong quotient_max_degree = 0, quotient_memory_mb = 0;
 static int quotient_mq_enabled = 1;
+static slong flag_orbit_budget = 1;
+static int flag_orbit_budget_auto = 1;
+static slong flag_max_retries = DR_MQ_FLAG_DEFAULT_RETRIES;
+
+void polynomial_solver_set_flag_orbit_budget(slong budget) {
+    flag_orbit_budget_auto = 0;
+    flag_orbit_budget = budget > 0 ? budget : 1;
+}
+
+void polynomial_solver_set_flag_orbit_budget_auto(int enabled) {
+    flag_orbit_budget_auto = !!enabled;
+}
+
+void polynomial_solver_set_flag_retries(slong retries) {
+    flag_max_retries = retries >= 0 ? retries : 0;
+}
 
 void polynomial_solver_set_quotient_mq(int enabled) {
     quotient_mq_enabled = !!enabled;
@@ -2474,9 +2491,122 @@ static int quotient_square_mq(char **polys, slong count,
     return eligible;
 }
 
+/* Adapt the one-root search result to the standard solution report. */
+static int save_flag_root(polynomial_solutions_t *sols, const ulong *root, slong n)
+{
+    sols->solution_sets = calloc(1, sizeof(*sols->solution_sets));
+    sols->solutions_per_var = calloc(n, sizeof(*sols->solutions_per_var));
+    if (!sols->solution_sets || !sols->solutions_per_var)
+        return 0;
+    sols->solution_sets[0] = calloc(n, sizeof(*sols->solution_sets[0]));
+    if (!sols->solution_sets[0])
+        return 0;
+    sols->num_solution_sets = 1;
+    for (slong i = 0; i < n; i++) {
+        fq_nmod_t *value = malloc(sizeof(*value));
+        if (!value)
+            return 0;
+        fq_nmod_init(*value, sols->ctx);
+        fq_nmod_set_ui(*value, root[i], sols->ctx);
+        sols->solution_sets[0][i] = value;
+        sols->solutions_per_var[i] = 1;
+    }
+    sols->checked_solution_sets = 1;
+    sols->verified_solution_sets = 1;
+    return 1;
+}
+
+static int solve_by_mq_flag(char **polys, slong count, variable_info_t *vars,
+    slong n, polynomial_solutions_t *sols)
+{
+    if (fq_nmod_ctx_degree(sols->ctx) != 1) {
+        sols->error_message = strdup("the flag solver requires a machine-word prime field");
+        return 0;
+    }
+    if (n <= 0 || count != n) {
+        sols->error_message = strdup("the flag solver requires a square system");
+        return 0;
+    }
+    if (n > FLINT_BITS - 3) {
+        sols->error_message = strdup("too many variables for the flag solver");
+        return 0;
+    }
+    if (g_field_equation_reduction || g_field_equation_final_only) {
+        sols->error_message = strdup("the flag solver requires the unreduced input equations");
+        return 0;
+    }
+
+    nmod_mpoly_ctx_t ctx;
+    nmod_mpoly_ctx_init(ctx, n, ORD_LEX, fq_nmod_ctx_prime(sols->ctx));
+    const char **names = flint_malloc(n * sizeof(*names));
+    nmod_mpoly_struct *equations = flint_malloc(n * sizeof(*equations));
+    ulong *root = flint_malloc(n * sizeof(*root));
+    for (slong i = 0; i < n; i++) {
+        names[i] = vars[i].name;
+        nmod_mpoly_init(equations + i, ctx);
+    }
+
+    slong parsed = 0;
+    while (parsed < n &&
+           nmod_mpoly_set_str_pretty(equations + parsed, polys[parsed], names, ctx) == 0)
+        parsed++;
+
+    int complete = 0;
+    if (parsed < n) {
+        char error[128];
+        flint_snprintf(error, sizeof(error), "the flag solver could not parse equation %wd",
+            parsed + 1);
+        sols->error_message = strdup(error);
+    } else {
+        slong effective_budget = flag_orbit_budget_auto ?
+            dr_mq_flag_auto_orbit_budget(n, fq_nmod_ctx_prime(sols->ctx)) :
+            flag_orbit_budget;
+        solver_progress("Solver: MQ coordinate flag (%ld equations, %ld variables, orbit budget %ld%s, max retries %ld)",
+            count, n, effective_budget, flag_orbit_budget_auto ? " [auto]" : "", flag_max_retries);
+        sols->elimination_summary = strdup("MQ coordinate flag (search for one verified root)");
+        dr_mq_flag_status status = dr_mq_flag_find_root_adaptive(
+            root, equations, n, ctx, effective_budget, flag_max_retries);
+        switch (status) {
+        case DR_MQ_FLAG_FOUND:
+            complete = save_flag_root(sols, root, n);
+            if (!complete)
+                sols->error_message = strdup("out of memory while storing the flag solver root");
+            break;
+        case DR_MQ_FLAG_NO_ROOT:
+            sols->has_no_solutions = 1;
+            complete = 1;
+            break;
+        case DR_MQ_FLAG_NONREGULAR:
+            sols->error_message = strdup(flag_max_retries > 0 ?
+                "the coordinate flag is not regular (even after random affine flag adaptation)" :
+                "the coordinate flag is not regular for the input equation and variable order");
+            break;
+        case DR_MQ_FLAG_ORBIT_LIMIT:
+            sols->error_message = strdup("a prefix orbit exceeds the budget (use --flag-orbit-budget to raise it)");
+            break;
+        case DR_MQ_FLAG_INVALID:
+            sols->error_message = strdup("the flag solver requires polynomials of total degree at most two");
+            break;
+        case DR_MQ_FLAG_INTERNAL_ERROR:
+            sols->error_message = strdup("the flag solver could not verify its computation");
+            break;
+        }
+    }
+
+    for (slong i = 0; i < n; i++)
+        nmod_mpoly_clear(equations + i, ctx);
+    flint_free(root);
+    flint_free(equations);
+    flint_free(names);
+    nmod_mpoly_ctx_clear(ctx);
+    return complete;
+}
+
 static int solve_selected(char **polys, slong count, variable_info_t *vars,
                           slong n, polynomial_solutions_t *sols)
 {
+    if (solver_method == POLYNOMIAL_SOLVER_FLAG)
+        return solve_by_mq_flag(polys, count, vars, n, sols);
     int use_quotient = solver_method == POLYNOMIAL_SOLVER_QUOTIENT ||
         (solver_method == POLYNOMIAL_SOLVER_AUTO && count > n);
     if (solver_method != POLYNOMIAL_SOLVER_DIXON && quotient_square_mq(polys,count,vars,n,sols->ctx)) {
@@ -2571,7 +2701,10 @@ polynomial_solutions_t* solve_polynomial_system_array(char **poly_strings, slong
     variable_info_t *sorted_vars = NULL;
     slong num_vars = 0;
     
-    if (!extract_and_sort_variables(poly_strings, num_polys, &sorted_vars, &num_vars, ctx)) {
+    if (solver_method == POLYNOMIAL_SOLVER_FLAG) {
+        /* Equation order and first occurrence of variables define the flag. */
+        sorted_vars = scan_solver_variables(poly_strings, num_polys, &num_vars, ctx, 0);
+    } else if (!extract_and_sort_variables(poly_strings, num_polys, &sorted_vars, &num_vars, ctx)) {
         polynomial_solutions_t *sols = (polynomial_solutions_t*) malloc(sizeof(polynomial_solutions_t));
         polynomial_solutions_init(sols, 0, ctx);
         sols->error_message = strdup("Variable extraction failed");
@@ -2588,7 +2721,8 @@ polynomial_solutions_t* solve_polynomial_system_array(char **poly_strings, slong
         sols->variable_names[i] = strdup(sorted_vars[i].name);
     }
 
-    if (solver_method != POLYNOMIAL_SOLVER_QUOTIENT && num_polys > 0 && num_vars > num_polys) {
+    if (solver_method != POLYNOMIAL_SOLVER_QUOTIENT && solver_method != POLYNOMIAL_SOLVER_FLAG &&
+        num_polys > 0 && num_vars > num_polys) {
         solver_trace_stdout("Underdetermined system detected: %ld variables, %ld equations\n",
                             num_vars, num_polys);
         solver_trace_stdout("Trying fixed-variable fallback: fix last %ld variable(s), total value sum <= %d\n",
@@ -2629,7 +2763,7 @@ polynomial_solutions_t* solve_polynomial_system_array(char **poly_strings, slong
             solver_trace_stdout("FINAL STATUS: system has no solutions over the finite field\n");
         } else {
             solver_trace_stdout("FINAL STATUS: found finite solutions\n");
-            if (sols->has_no_solutions == 0) {
+            if (sols->has_no_solutions == 0 && solver_method != POLYNOMIAL_SOLVER_FLAG) {
                 double check_start=dr_profile_start();
                 filter_solutions_by_verification(sols, poly_strings, num_polys, sorted_vars);
                 dr_profile_end("solver.verify_solutions",check_start);

@@ -49,6 +49,7 @@ void drsolve_cli_print_usage(const char *prog_name)
     printf("OPTIONS:\n");
     printf("  -r \"[d1,d2,...,dn]\" random polynomial generation\n");
     printf("  -s  solving mode (auto-enables when no vars given)\n");
+    puts("  --solver flag     Find one verified root of an eligible prime-field MQ system.");
     printf("  -c  complexity analysis mode (field_size optional)\n");
     printf("EXAMPLES:\n");
     printf("  Dixon resultant elimination:\n");
@@ -124,8 +125,14 @@ void drsolve_cli_print_full_usage(const char *prog_name)
     puts("");
     puts("SOLVING:");
     puts("  -s, --solve                    Solve the system; automatic without elim vars.");
-    puts("  --solver auto|dixon|quotient    Select solver and enable solving (default auto).");
+    puts("  --solver auto|dixon|quotient|flag  Select solver and enable solving (default auto).");
     puts("                                Auto uses Dixon for 2 equations in 2 variables, including back substitution.");
+    puts("  Flag mode finds one verified root or proves absence for eligible square MQ");
+    puts("  systems over word-size prime fields. Prefix checks try the input coordinate");
+    puts("  flag first and automatically adapt via random affine flags if nonregular.");
+    puts("  --flag-orbit-budget C|auto     Set the flag prefix orbit budget (default auto).");
+    puts("  --flag-retries N               Nonregular random-flag retry budget (default 16; 0 = strict).");
+    puts("  --no-flag-randomize            Disable nonregular random-flag adaptation.");
     puts("  --solve-rational-only          Solve over Q, keeping exact rational solutions.");
     puts("  --specialize-vars \"z=0,w=1\"    Fix variables before solving. In extensions,");
     puts("                                integers encode generator coefficients:");
@@ -144,6 +151,7 @@ void drsolve_cli_print_full_usage(const char *prog_name)
     puts("  --sift-max-degree D            Positive sift degree limit (default 4).");
     puts("  Examples:");
     printf("    %s --solver quotient \"x^2-1, y-x\" 257\n", prog_name);
+    printf("    %s --solver flag \"x^2-2+y, y^2+y+x\" 5\n", prog_name);
     printf("    %s --solve-rational-only \"x^2-1, y-x\" 0\n", prog_name);
     printf("    %s -s --specialize-vars \"z=0,w=1\" \"x+z, y+w\" 257\n", prog_name);
     puts("");
@@ -356,6 +364,9 @@ static int validate_cli_options(int argc, char *argv[])
         {"sift-max-degree", required_argument, NULL, OPT_FLAG},
         {"quotient", no_argument, NULL, OPT_FLAG},
         {"solver", required_argument, NULL, OPT_FLAG},
+        {"flag-orbit-budget", required_argument, NULL, OPT_FLAG},
+        {"flag-retries", required_argument, NULL, OPT_FLAG},
+        {"no-flag-randomize", no_argument, NULL, OPT_FLAG},
         {"quotient-max-degree", required_argument, NULL, OPT_FLAG},
         {"quotient-memory", required_argument, NULL, OPT_FLAG},
         {"comp", no_argument, NULL, 'c'},

@@ -213,6 +213,7 @@ MATH_SOURCES = $(SRC_DIR)/f4_complexity/exact.c \
                $(SRC_DIR)/solver/complex_solver.c \
                $(SRC_DIR)/solver/fmpq_acb_roots.c \
                $(SRC_DIR)/solver/fq_nmod_roots.c \
+               $(SRC_DIR)/solver/mq_flag.c \
                $(SRC_DIR)/solver/large_prime_system_solver.c \
                $(SRC_DIR)/solver/polynomial_system_solver.c \
                $(SRC_DIR)/solver/quotient_solver.c \

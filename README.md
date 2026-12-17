@@ -73,7 +73,10 @@ Example:
 ```bash
 ./drsolve "x^2+y^2+z^2-6, x+y+z-4, x*y*z-x-1" 0
 ```
-- Writes all solutions to `out/solution_YYYYMMDD_HHMMSS.dr`
+- Writes solutions to `out/solution_YYYYMMDD_HHMMSS.dr`
+
+Use `--solver flag` to find one verified root of an eligible square quadratic system over a machine-word prime field.
+See the [flag solver options](doc/usage.md#solving-systems) for the prefix conditions and orbit budget.
 
 ### FILE FORMAT
 #### File input/output

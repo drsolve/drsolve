@@ -3282,6 +3282,10 @@ int drsolve_cli_main(int argc, char *argv[], const char *prog_name)
     polynomial_solver_method_t solver_method = POLYNOMIAL_SOLVER_AUTO;
     int solver_method_explicit = 0, quotient_limits_given = 0;
     slong quotient_degree = 0, quotient_memory = 0;
+    slong flag_budget = 1;
+    int flag_budget_given = 0, flag_budget_auto = 1;
+    slong flag_retries = 16;
+    int flag_retries_given = 0;
     int    solve_rational_only_mode = 0;
     int    comp_mode   = 0;
     int    rand_mode   = 0;   /* --random / -r */
@@ -3373,11 +3377,42 @@ int drsolve_cli_main(int argc, char *argv[], const char *prog_name)
             if (!strcmp(method, "auto")) solver_method = POLYNOMIAL_SOLVER_AUTO;
             else if (!strcmp(method, "dixon")) solver_method = POLYNOMIAL_SOLVER_DIXON;
             else if (!strcmp(method, "quotient")) solver_method = POLYNOMIAL_SOLVER_QUOTIENT;
-            else { fprintf(stderr, "Error: --solver expects auto, dixon, or quotient.\n"); return 1; }
+            else if (!strcmp(method, "flag")) solver_method = POLYNOMIAL_SOLVER_FLAG;
+            else { fprintf(stderr, "Error: --solver expects auto, dixon, quotient, or flag.\n"); return 1; }
             solver_method_explicit = 1;
             solve_mode = 1;
         } else if (strcmp(argv[i], "--solver") == 0) {
-            fprintf(stderr, "Error: --solver requires auto, dixon, or quotient.\n"); return 1;
+            fprintf(stderr, "Error: --solver requires auto, dixon, quotient, or flag.\n"); return 1;
+        } else if (!strcmp(argv[i], "--flag-orbit-budget")) {
+            if (i + 1 < argc && !strcmp(argv[i + 1], "auto")) {
+                flag_budget_auto = 1;
+                flag_budget_given = 1;
+                i++;
+            } else {
+                errno = 0;
+                if (i + 1 >= argc || !parse_positive_slong_option(argv[i + 1], &flag_budget) || errno == ERANGE) {
+                    fprintf(stderr, "Error: --flag-orbit-budget requires a positive integer or 'auto'.\n");
+                    return 1;
+                }
+                flag_budget_auto = 0;
+                flag_budget_given = 1;
+                i++;
+            }
+        } else if (!strcmp(argv[i], "--flag-retries")) {
+            char *end = NULL;
+            errno = 0;
+            long parsed = (i + 1 < argc) ? strtol(argv[i + 1], &end, 10) : -1;
+            if (i + 1 >= argc || errno == ERANGE || end == argv[i + 1] || *end ||
+                parsed < 0 || (unsigned long)parsed > (ulong)WORD_MAX) {
+                fprintf(stderr, "Error: --flag-retries requires a non-negative integer.\n");
+                return 1;
+            }
+            flag_retries = (slong)parsed;
+            flag_retries_given = 1;
+            i++;
+        } else if (!strcmp(argv[i], "--no-flag-randomize")) {
+            flag_retries = 0;
+            flag_retries_given = 1;
         } else if ((!strcmp(argv[i], "--quotient-max-degree") ||
                     !strcmp(argv[i], "--quotient-memory")) && i + 1 < argc) {
             char *end = NULL;
@@ -4271,6 +4306,24 @@ int drsolve_cli_main(int argc, char *argv[], const char *prog_name)
         fprintf(stderr, "Error: --solve-rational-only is only supported for field_size=0.\n");
         goto cleanup_fail;
     }
+    if (flag_budget_given && solver_method != POLYNOMIAL_SOLVER_FLAG) {
+        fprintf(stderr, "Error: --flag-orbit-budget requires --solver flag.\n");
+        goto cleanup_fail;
+    }
+    if (flag_retries_given && solver_method != POLYNOMIAL_SOLVER_FLAG) {
+        fprintf(stderr, "Error: --flag-retries / --no-flag-randomize requires --solver flag.\n");
+        goto cleanup_fail;
+    }
+    if (solver_method == POLYNOMIAL_SOLVER_FLAG) {
+        if (rational_mode || large_prime_mode || power != 1) {
+            fprintf(stderr, "Error: --solver flag requires a machine-word prime field.\n");
+            goto cleanup_fail;
+        }
+        if (field_eq_mode || field_eq_final_only_mode) {
+            fprintf(stderr, "Error: --solver flag requires the unreduced input equations.\n");
+            goto cleanup_fail;
+        }
+    }
     if (solver_method == POLYNOMIAL_SOLVER_QUOTIENT &&
         (rational_mode)) {
         fprintf(stderr, "Error: --solver quotient requires a finite field.\n");
@@ -4282,7 +4335,7 @@ int drsolve_cli_main(int argc, char *argv[], const char *prog_name)
         goto cleanup_fail;
     }
     if (quotient_limits_given && (rational_mode ||
-                                 solver_method == POLYNOMIAL_SOLVER_DIXON)) {
+        (solver_method != POLYNOMIAL_SOLVER_AUTO && solver_method != POLYNOMIAL_SOLVER_QUOTIENT))) {
         fprintf(stderr, "Error: quotient limits require --solver auto or quotient over a finite field.\n");
         goto cleanup_fail;
     }
@@ -4624,7 +4677,7 @@ random_done:
         }
     }
 
-    if (!comp_mode && !ideal_str && mq_quotient <= 0 &&
+    if (!comp_mode && !ideal_str && mq_quotient <= 0 && solver_method != POLYNOMIAL_SOLVER_FLAG &&
         !resultant_method_explicit && !determinant_method_explicit &&
         polys_str && (solve_mode || vars_str)) {
         int poly_count = count_comma_separated_items(polys_str);
@@ -4974,6 +5027,11 @@ random_done:
             polynomial_solver_set_realtime_progress(enable_solver_realtime_progress);
             polynomial_solver_set_internal_trace(solve_verbose_mode);
             polynomial_solver_set_method(solver_method);
+            if (flag_budget_auto)
+                polynomial_solver_set_flag_orbit_budget_auto(1);
+            else
+                polynomial_solver_set_flag_orbit_budget(flag_budget);
+            polynomial_solver_set_flag_retries(flag_retries);
             polynomial_solver_set_quotient_mq(quotient_mq_enabled);
             polynomial_solver_set_quotient_limits(quotient_degree, quotient_memory);
 

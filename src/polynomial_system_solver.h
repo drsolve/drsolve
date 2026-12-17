@@ -90,9 +90,16 @@ void polynomial_solver_set_internal_trace(int enabled);
 typedef enum {
     POLYNOMIAL_SOLVER_AUTO = 0,
     POLYNOMIAL_SOLVER_DIXON,
-    POLYNOMIAL_SOLVER_QUOTIENT
+    POLYNOMIAL_SOLVER_QUOTIENT,
+    POLYNOMIAL_SOLVER_FLAG
 } polynomial_solver_method_t;
 void polynomial_solver_set_method(polynomial_solver_method_t method);
+/* Flag mode returns at most one verified root. Default budget is auto;
+ * polynomial_solver_set_flag_orbit_budget(C) sets an explicit budget C >= 1. */
+void polynomial_solver_set_flag_orbit_budget(slong budget);
+void polynomial_solver_set_flag_orbit_budget_auto(int enabled);
+/* Nonregular coordinate-flag adaptation retries (default 16; 0 disables randomization). */
+void polynomial_solver_set_flag_retries(slong retries);
 /* Both limits default to 0 (unlimited); positive values opt into a budget. */
 void polynomial_solver_set_quotient_limits(slong max_degree, slong memory_mb);
 /* Enable square-MQ Bezoutian dispatch for the quotient solver (default on). */

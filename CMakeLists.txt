@@ -657,6 +657,7 @@ set(MATH_SOURCES
   src/solver/complex_solver.c
   src/solver/fmpq_acb_roots.c
   src/solver/fq_nmod_roots.c
+  src/solver/mq_flag.c
   src/solver/large_prime_system_solver.c
   src/solver/polynomial_system_solver.c
   src/solver/quotient_solver.c
@@ -964,6 +965,9 @@ if(BUILD_TESTING)
   endif()
 
   if(Python3_Interpreter_FOUND)
+    add_test(NAME drsolve_mq_flag_cli
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/src/test/cli/mq_flag_cli_test.py
+              $<TARGET_FILE:drsolve_exe>)
     add_test(NAME drsolve_quotient_mode_cli
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/src/test/cli/quotient_mode_cli_test.py
               $<TARGET_FILE:drsolve_exe>)
@@ -1018,6 +1022,18 @@ if(BUILD_TESTING)
     set_tests_properties(drsolve_prime_step4 PROPERTIES
       ENVIRONMENT "OMP_NUM_THREADS=1;DRSOLVE_PML_MUL=ntt;DRSOLVE_PML_DET_ROW_ORDER=degree")
   endif()
+
+  add_executable(mq_flag_test src/test/mq/mq_flag_test.c)
+  drsolve_target_common(mq_flag_test)
+  target_compile_options(mq_flag_test PRIVATE -UNDEBUG)
+  if(TARGET drsolve_static)
+    target_link_libraries(mq_flag_test PRIVATE drsolve_static)
+  elseif(TARGET drsolve_shared)
+    target_link_libraries(mq_flag_test PRIVATE drsolve_shared)
+  else()
+    target_sources(mq_flag_test PRIVATE ${MATH_SOURCES})
+  endif()
+  add_test(NAME drsolve_mq_flag COMMAND mq_flag_test)
 
   add_executable(quotient_solver_test src/test/solver/quotient_solver_test.c)
   drsolve_target_common(quotient_solver_test)

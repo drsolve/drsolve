@@ -2028,6 +2028,17 @@ large_prime_solutions_t *solve_large_prime_polynomial_system_string(const char *
     if (!poly_strings || num_polys == 0)
         return NULL;
 
+    if (lp_method == POLYNOMIAL_SOLVER_FLAG) {
+        free_split_strings(poly_strings, num_polys);
+        sols = malloc(sizeof(*sols));
+        if (sols) {
+            lp_solutions_init(sols, 0, prime);
+            sols->num_equations = num_polys;
+            lp_set_error(sols, "the flag solver requires a machine-word prime field");
+        }
+        return sols;
+    }
+
     if (!rational_extract_and_sort_variables(poly_strings, num_polys, &vars, &num_vars)) {
         free_split_strings(poly_strings, num_polys);
         return NULL;
