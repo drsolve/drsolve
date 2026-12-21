@@ -4315,14 +4315,27 @@ int drsolve_cli_main(int argc, char *argv[], const char *prog_name)
         fprintf(stderr, "Error: --flag-retries / --no-flag-randomize requires --solver flag.\n");
         goto cleanup_fail;
     }
-    if (solver_method == POLYNOMIAL_SOLVER_FLAG || solver_method == POLYNOMIAL_SOLVER_SPLIT) {
-        const char *sname = (solver_method == POLYNOMIAL_SOLVER_SPLIT) ? "split" : "flag";
+    if (solver_method == POLYNOMIAL_SOLVER_FLAG) {
         if (rational_mode || large_prime_mode || power != 1) {
-            fprintf(stderr, "Error: --solver %s requires a machine-word prime field.\n", sname);
+            fprintf(stderr, "Error: --solver flag requires a machine-word prime field.\n");
             goto cleanup_fail;
         }
         if (field_eq_mode || field_eq_final_only_mode) {
-            fprintf(stderr, "Error: --solver %s requires the unreduced input equations.\n", sname);
+            fprintf(stderr, "Error: --solver flag requires the unreduced input equations.\n");
+            goto cleanup_fail;
+        }
+    }
+    if (solver_method == POLYNOMIAL_SOLVER_SPLIT) {
+        int ok_prime = (!rational_mode && !large_prime_mode && power == 1);
+        int ok_gf2n = (!rational_mode && !large_prime_mode &&
+                       prime == 2 && power >= 2 && power <= 12);
+        if (!ok_prime && !ok_gf2n) {
+            fprintf(stderr,
+                    "Error: --solver split requires a machine-word prime field or binary extension field 2^k (2 <= k <= 12).\n");
+            goto cleanup_fail;
+        }
+        if (field_eq_mode || field_eq_final_only_mode) {
+            fprintf(stderr, "Error: --solver split requires the unreduced input equations.\n");
             goto cleanup_fail;
         }
     }

@@ -2603,11 +2603,38 @@ static int solve_by_mq_flag(char **polys, slong count, variable_info_t *vars,
     return complete;
 }
 
+static int save_fq_root(polynomial_solutions_t *sols, const fq_nmod_struct *root, slong n)
+{
+    sols->solution_sets = calloc(1, sizeof(*sols->solution_sets));
+    sols->solutions_per_var = calloc(n, sizeof(*sols->solutions_per_var));
+    if (!sols->solution_sets || !sols->solutions_per_var)
+        return 0;
+    sols->solution_sets[0] = calloc(n, sizeof(*sols->solution_sets[0]));
+    if (!sols->solution_sets[0])
+        return 0;
+    sols->num_solution_sets = 1;
+    for (slong i = 0; i < n; i++) {
+        fq_nmod_t *value = malloc(sizeof(*value));
+        if (!value)
+            return 0;
+        fq_nmod_init(*value, sols->ctx);
+        fq_nmod_set(*value, root + i, sols->ctx);
+        sols->solution_sets[0][i] = value;
+        sols->solutions_per_var[i] = 1;
+    }
+    sols->checked_solution_sets = 1;
+    sols->verified_solution_sets = 1;
+    return 1;
+}
+
 static int solve_by_mq_split(char **polys, slong count, variable_info_t *vars,
     slong n, polynomial_solutions_t *sols)
 {
-    if (fq_nmod_ctx_degree(sols->ctx) != 1) {
-        sols->error_message = strdup("the split solver requires a machine-word prime field");
+    slong ext_deg = fq_nmod_ctx_degree(sols->ctx);
+    ulong ch_p = fq_nmod_ctx_prime(sols->ctx);
+    if (ext_deg != 1 && !(ch_p == 2 && ext_deg >= 2 && ext_deg <= 12)) {
+        sols->error_message = strdup(
+            "the split solver requires a machine-word prime field or binary extension field 2^k (2 <= k <= 12)");
         return 0;
     }
     if (n <= 0 || count != n) {
@@ -2621,6 +2648,68 @@ static int solve_by_mq_split(char **polys, slong count, variable_info_t *vars,
     if (g_field_equation_reduction || g_field_equation_final_only) {
         sols->error_message = strdup("the split solver requires the unreduced input equations");
         return 0;
+    }
+
+    if (ext_deg > 1) {
+        fq_nmod_mpoly_ctx_t mctx;
+        fq_nmod_mpoly_ctx_init(mctx, n, ORD_LEX, sols->ctx);
+        const char **names = flint_malloc((size_t)(n + 1) * sizeof(*names));
+        fq_nmod_mpoly_struct *equations = flint_malloc((size_t)n * sizeof(*equations));
+        fq_nmod_struct *root = flint_malloc((size_t)n * sizeof(*root));
+        for (slong i = 0; i < n; i++) {
+            names[i] = vars[i].name;
+            fq_nmod_mpoly_init(equations + i, mctx);
+            fq_nmod_init(root + i, sols->ctx);
+        }
+        names[n] = NULL;
+
+        slong parsed = 0;
+        while (parsed < n &&
+               fq_nmod_mpoly_set_str_pretty(equations + parsed, polys[parsed], names, mctx) == 0)
+            parsed++;
+
+        int complete = 0;
+        if (parsed < n) {
+            char error[128];
+            flint_snprintf(error, sizeof(error), "the split solver could not parse equation %wd",
+                parsed + 1);
+            sols->error_message = strdup(error);
+        } else {
+            solver_progress("Solver: MQ low-space split homotopy (%ld equations, %ld variables, GF(2^%ld))",
+                count, n, (long)ext_deg);
+            sols->elimination_summary = strdup("MQ low-space split homotopy over GF(2^k) (VPCLMULQDQ)");
+            dr_mq_split_status status = dr_mq_split_find_root_gf2n(root, equations, n, mctx);
+            switch (status) {
+            case DR_MQ_SPLIT_FOUND:
+                complete = save_fq_root(sols, root, n);
+                if (!complete)
+                    sols->error_message = strdup("out of memory while storing the split solver root");
+                break;
+            case DR_MQ_SPLIT_NO_ROOT:
+                sols->has_no_solutions = 1;
+                complete = 1;
+                break;
+            case DR_MQ_SPLIT_NONISOLATED:
+                sols->error_message = strdup("the system is degenerate or positive-dimensional");
+                break;
+            case DR_MQ_SPLIT_INVALID:
+                sols->error_message = strdup("the split solver requires polynomials of total degree at most two");
+                break;
+            case DR_MQ_SPLIT_INTERNAL_ERROR:
+                sols->error_message = strdup("the split solver could not verify its computation");
+                break;
+            }
+        }
+
+        for (slong i = 0; i < n; i++) {
+            fq_nmod_mpoly_clear(equations + i, mctx);
+            fq_nmod_clear(root + i, sols->ctx);
+        }
+        flint_free(root);
+        flint_free(equations);
+        flint_free(names);
+        fq_nmod_mpoly_ctx_clear(mctx);
+        return complete;
     }
 
     nmod_mpoly_ctx_t ctx;

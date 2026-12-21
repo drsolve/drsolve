@@ -120,17 +120,23 @@ FLINT_FORCE_INLINE __m512i split_mont50_reduce_acc_avx512(__m512i acc_lo, __m512
     return _mm512_min_epu64(rem, _mm512_sub_epi64(rem, v2P));
 }
 
-/* Plain (non-Montgomery) reduction of T = (acc_hi << 52) + acc_lo mod P50 in [0, 2*P50) */
+/* Plain (non-Montgomery) reduction of T = (acc_hi << 52) + acc_lo mod P50 in [0, 2*P50).
+ * Uses exact bit-12 Solinas split so T up to 2^86 never overflows 64-bit lanes. */
 FLINT_FORCE_INLINE __m512i split_solinas50_reduce_plain_avx512(__m512i acc_lo, __m512i acc_hi)
 {
     const __m512i vP = _mm512_set1_epi64(SPLIT_P50);
     const __m512i v2P = _mm512_set1_epi64(2 * SPLIT_P50);
     const __m512i vMask50 = _mm512_set1_epi64(SPLIT_MASK50);
+    const __m512i vMask12 = _mm512_set1_epi64(0xFFFULL);
 
     __m512i t0 = _mm512_and_si512(acc_lo, vMask50);
-    __m512i rem_top = _mm512_add_epi64(_mm512_slli_epi64(acc_hi, 2), _mm512_srli_epi64(acc_lo, 50));
+    __m512i r = _mm512_add_epi64(_mm512_slli_epi64(acc_hi, 2), _mm512_srli_epi64(acc_lo, 50));
+    __m512i r_lo = _mm512_and_si512(r, vMask12);
+    __m512i r_hi = _mm512_srli_epi64(r, 12);
+    __m512i lh = _mm512_add_epi64(r_lo, r_hi);
+    __m512i rh = _mm512_add_epi64(r, r_hi);
     __m512i S1 = _mm512_sub_epi64(
-        _mm512_add_epi64(_mm512_add_epi64(t0, vP), _mm512_slli_epi64(rem_top, 38)), rem_top);
+        _mm512_add_epi64(_mm512_add_epi64(t0, v2P), _mm512_slli_epi64(lh, 38)), rh);
     __m512i s1_hi = _mm512_srli_epi64(S1, 50);
     __m512i s1_lo = _mm512_and_si512(S1, vMask50);
     __m512i rem = _mm512_sub_epi64(
@@ -180,7 +186,7 @@ static uint64_t split_powmod62(uint64_t base, uint64_t exp)
 }
 
 typedef struct {
-    int use_50bit;       /* 1 => 50-bit AVX-512 IFMA engine, 0 => 62-bit engine */
+    int use_50bit;       /* 1 => 50-bit AVX-512 IFMA engine (+ mixed-radix 3/5), 0 => 62-bit engine */
     uint64_t P_mod;
     slong max_len;
     int max_log2;
@@ -188,6 +194,29 @@ typedef struct {
     uint64_t *tw_inv;
     uint64_t inv_len_mont[32];
     uint64_t inv_len_r2_mont[32];
+
+    /* Mixed-radix {3, 5} * 2^k (k >= 4) tables for 50-bit Solinas prime (P50 - 1 = 4095 * 2^38) */
+    uint64_t one_mont50;
+    uint64_t w3_fwd_mont[3];
+    uint64_t w3_inv_mont[3];
+    uint64_t w5_fwd_mont[5];
+    uint64_t w5_inv_mont[5];
+
+    uint64_t wL3_u_mont[28][3];
+    uint64_t wL3_fwd_init[28][3][8];
+    uint64_t wL3_fwd_step8[28][3];
+    uint64_t wL3_inv_init[28][3][8];
+    uint64_t wL3_inv_step8[28][3];
+    uint64_t inv_len3_mont[28];
+    uint64_t inv_len3_r2_mont[28];
+
+    uint64_t wL5_u_mont[28][5];
+    uint64_t wL5_fwd_init[28][5][8];
+    uint64_t wL5_fwd_step8[28][5];
+    uint64_t wL5_inv_init[28][5][8];
+    uint64_t wL5_inv_step8[28][5];
+    uint64_t inv_len5_mont[28];
+    uint64_t inv_len5_r2_mont[28];
 } split_ntt_plan_t;
 
 static slong split_next_pow2(slong x)
@@ -206,8 +235,39 @@ static int split_log2_pow2(slong L)
     return k;
 }
 
+/* Choose optimal NTT transform length L >= min_len from {2^k} U {3*2^k, 5*2^k : k >= 4} */
+static slong split_choose_ntt_len(slong min_len, int allow_3_5)
+{
+    if (min_len <= 2)
+        return 2;
+    slong best = split_next_pow2(min_len);
+#if !SPLIT_HAVE_AVX512_IFMA
+    allow_3_5 = 0;
+#endif
+    if (!allow_3_5)
+        return best;
+    for (int k = 4; ((slong)1 << k) < best && k < 28; k++) {
+        slong c3 = (slong)3 << k;
+        if (c3 >= min_len && c3 < best)
+            best = c3;
+        slong c5 = (slong)5 << k;
+        if (c5 >= min_len && c5 < best)
+            best = c5;
+    }
+    return best;
+}
+
+FLINT_FORCE_INLINE void split_ntt_decompose(slong L, int *R_out, slong *M_out, int *k_out)
+{
+    int k = __builtin_ctzl((unsigned long)L);
+    *R_out = (int)(L >> k);
+    *M_out = (slong)1 << k;
+    *k_out = k;
+}
+
 static void split_ntt_plan_init(split_ntt_plan_t *plan, slong max_len, int use_50bit)
 {
+    memset(plan, 0, sizeof(*plan));
     max_len = split_next_pow2(FLINT_MAX(max_len, 2));
     int max_k = split_log2_pow2(max_len);
 
@@ -273,6 +333,59 @@ static void split_ntt_plan_init(split_ntt_plan_t *plan, slong max_len, int use_5
             plan->inv_len_r2_mont[k] = split_to_mont62(plan->inv_len_mont[k]);
         }
     }
+
+    if (use_50bit) {
+        plan->one_mont50 = split_to_mont50(1);
+        uint64_t w3 = split_powmod50(SPLIT_PRIM50, (SPLIT_P50 - 1) / 3);
+        uint64_t w5 = split_powmod50(SPLIT_PRIM50, (SPLIT_P50 - 1) / 5);
+        for (int p = 0; p < 3; p++) {
+            plan->w3_fwd_mont[p] = split_to_mont50(split_powmod50(w3, (uint64_t)p));
+            plan->w3_inv_mont[p] = split_to_mont50(split_powmod50(w3, (uint64_t)((3 - p) % 3)));
+        }
+        for (int p = 0; p < 5; p++) {
+            plan->w5_fwd_mont[p] = split_to_mont50(split_powmod50(w5, (uint64_t)p));
+            plan->w5_inv_mont[p] = split_to_mont50(split_powmod50(w5, (uint64_t)((5 - p) % 5)));
+        }
+
+        int k_lim = FLINT_MIN(max_k, 27);
+        for (int k = 4; k <= k_lim; k++) {
+            uint64_t L3 = (uint64_t)3 << k;
+            uint64_t wL3 = split_powmod50(SPLIT_PRIM50, (SPLIT_P50 - 1) / L3);
+            uint64_t wL3_inv = split_powmod50(wL3, SPLIT_P50 - 2);
+            uint64_t invL3 = split_powmod50(L3, SPLIT_P50 - 2);
+            plan->inv_len3_mont[k] = split_to_mont50(invL3);
+            plan->inv_len3_r2_mont[k] = split_to_mont50(plan->inv_len3_mont[k]);
+            for (int u = 0; u < 3; u++) {
+                uint64_t wu = split_powmod50(wL3, (uint64_t)u);
+                uint64_t wu_inv = split_powmod50(wL3_inv, (uint64_t)u);
+                plan->wL3_u_mont[k][u] = split_to_mont50(wu);
+                plan->wL3_fwd_step8[k][u] = split_to_mont50(split_powmod50(wu, 8));
+                plan->wL3_inv_step8[k][u] = split_to_mont50(split_powmod50(wu_inv, 8));
+                for (int lane = 0; lane < 8; lane++) {
+                    plan->wL3_fwd_init[k][u][lane] = split_to_mont50(split_powmod50(wu, (uint64_t)lane));
+                    plan->wL3_inv_init[k][u][lane] = split_to_mont50(split_powmod50(wu_inv, (uint64_t)lane));
+                }
+            }
+
+            uint64_t L5 = (uint64_t)5 << k;
+            uint64_t wL5 = split_powmod50(SPLIT_PRIM50, (SPLIT_P50 - 1) / L5);
+            uint64_t wL5_inv = split_powmod50(wL5, SPLIT_P50 - 2);
+            uint64_t invL5 = split_powmod50(L5, SPLIT_P50 - 2);
+            plan->inv_len5_mont[k] = split_to_mont50(invL5);
+            plan->inv_len5_r2_mont[k] = split_to_mont50(plan->inv_len5_mont[k]);
+            for (int u = 0; u < 5; u++) {
+                uint64_t wu = split_powmod50(wL5, (uint64_t)u);
+                uint64_t wu_inv = split_powmod50(wL5_inv, (uint64_t)u);
+                plan->wL5_u_mont[k][u] = split_to_mont50(wu);
+                plan->wL5_fwd_step8[k][u] = split_to_mont50(split_powmod50(wu, 8));
+                plan->wL5_inv_step8[k][u] = split_to_mont50(split_powmod50(wu_inv, 8));
+                for (int lane = 0; lane < 8; lane++) {
+                    plan->wL5_fwd_init[k][u][lane] = split_to_mont50(split_powmod50(wu, (uint64_t)lane));
+                    plan->wL5_inv_init[k][u][lane] = split_to_mont50(split_powmod50(wu_inv, (uint64_t)lane));
+                }
+            }
+        }
+    }
 }
 
 static void split_ntt_plan_clear(split_ntt_plan_t *plan)
@@ -282,7 +395,7 @@ static void split_ntt_plan_clear(split_ntt_plan_t *plan)
     memset(plan, 0, sizeof(*plan));
 }
 
-static void split_ntt_fwd(uint64_t *a, slong L, const split_ntt_plan_t *plan)
+static void split_ntt_fwd_pow2(uint64_t *a, slong L, const split_ntt_plan_t *plan)
 {
 #if SPLIT_HAVE_AVX512_IFMA
     if (plan->use_50bit) {
@@ -425,7 +538,107 @@ static void split_ntt_fwd(uint64_t *a, slong L, const split_ntt_plan_t *plan)
     }
 }
 
-static void split_ntt_inv(uint64_t *a, slong L, const split_ntt_plan_t *plan, int cancel_R_inv)
+static void split_ntt_fwd(uint64_t *a, slong L, const split_ntt_plan_t *plan)
+{
+    int R, k;
+    slong M;
+    split_ntt_decompose(L, &R, &M, &k);
+    if (R == 1) {
+        split_ntt_fwd_pow2(a, L, plan);
+        return;
+    }
+#if SPLIT_HAVE_AVX512_IFMA
+    const __m512i v2P = _mm512_set1_epi64(2 * SPLIT_P50);
+    const __m512i vone = _mm512_set1_epi64(plan->one_mont50);
+    if (R == 3) {
+        uint64_t *p0 = a, *p1 = a + M, *p2 = a + 2 * M;
+        __m512i vw1 = _mm512_loadu_si512(plan->wL3_fwd_init[k][1]);
+        __m512i vw2 = _mm512_loadu_si512(plan->wL3_fwd_init[k][2]);
+        const __m512i vs1 = _mm512_set1_epi64(plan->wL3_fwd_step8[k][1]);
+        const __m512i vs2 = _mm512_set1_epi64(plan->wL3_fwd_step8[k][2]);
+        const __m512i vw3_1 = _mm512_set1_epi64(plan->w3_fwd_mont[1]);
+        const __m512i vw3_2 = _mm512_set1_epi64(plan->w3_fwd_mont[2]);
+
+        for (slong j = 0; j < M; j += 8) {
+            __m512i a0 = _mm512_loadu_si512(p0 + j);
+            __m512i a1 = _mm512_loadu_si512(p1 + j);
+            __m512i a2 = _mm512_loadu_si512(p2 + j);
+
+            __m512i y0 = _mm512_add_epi64(a0, a1);
+            y0 = _mm512_min_epu64(y0, _mm512_sub_epi64(y0, v2P));
+            y0 = _mm512_add_epi64(y0, a2);
+            y0 = _mm512_min_epu64(y0, _mm512_sub_epi64(y0, v2P));
+
+            __m512i lo1 = _mm512_madd52lo_epu64(_mm512_setzero_si512(), a0, vone);
+            __m512i hi1 = _mm512_madd52hi_epu64(_mm512_setzero_si512(), a0, vone);
+            lo1 = _mm512_madd52lo_epu64(lo1, a1, vw3_1);
+            hi1 = _mm512_madd52hi_epu64(hi1, a1, vw3_1);
+            lo1 = _mm512_madd52lo_epu64(lo1, a2, vw3_2);
+            hi1 = _mm512_madd52hi_epu64(hi1, a2, vw3_2);
+            __m512i y1 = split_mont50_mul_lazy_avx512(split_mont50_reduce_acc_avx512(lo1, hi1), vw1);
+
+            __m512i lo2 = _mm512_madd52lo_epu64(_mm512_setzero_si512(), a0, vone);
+            __m512i hi2 = _mm512_madd52hi_epu64(_mm512_setzero_si512(), a0, vone);
+            lo2 = _mm512_madd52lo_epu64(lo2, a1, vw3_2);
+            hi2 = _mm512_madd52hi_epu64(hi2, a1, vw3_2);
+            lo2 = _mm512_madd52lo_epu64(lo2, a2, vw3_1);
+            hi2 = _mm512_madd52hi_epu64(hi2, a2, vw3_1);
+            __m512i y2 = split_mont50_mul_lazy_avx512(split_mont50_reduce_acc_avx512(lo2, hi2), vw2);
+
+            _mm512_storeu_si512(p0 + j, y0);
+            _mm512_storeu_si512(p1 + j, y1);
+            _mm512_storeu_si512(p2 + j, y2);
+
+            vw1 = split_mont50_mul_lazy_avx512(vw1, vs1);
+            vw2 = split_mont50_mul_lazy_avx512(vw2, vs2);
+        }
+        split_ntt_fwd_pow2(p0, M, plan);
+        split_ntt_fwd_pow2(p1, M, plan);
+        split_ntt_fwd_pow2(p2, M, plan);
+        return;
+    }
+    if (R == 5) {
+        uint64_t *p[5] = { a, a + M, a + 2 * M, a + 3 * M, a + 4 * M };
+        __m512i vw[5], vs[5], vw5[5];
+        for (int u = 1; u < 5; u++) {
+            vw[u] = _mm512_loadu_si512(plan->wL5_fwd_init[k][u]);
+            vs[u] = _mm512_set1_epi64(plan->wL5_fwd_step8[k][u]);
+            vw5[u] = _mm512_set1_epi64(plan->w5_fwd_mont[u]);
+        }
+        for (slong j = 0; j < M; j += 8) {
+            __m512i av[5];
+            for (int v = 0; v < 5; v++)
+                av[v] = _mm512_loadu_si512(p[v] + j);
+
+            __m512i y0 = av[0];
+            for (int v = 1; v < 5; v++) {
+                y0 = _mm512_add_epi64(y0, av[v]);
+                y0 = _mm512_min_epu64(y0, _mm512_sub_epi64(y0, v2P));
+            }
+            _mm512_storeu_si512(p[0] + j, y0);
+
+            for (int u = 1; u < 5; u++) {
+                __m512i lo = _mm512_madd52lo_epu64(_mm512_setzero_si512(), av[0], vone);
+                __m512i hi = _mm512_madd52hi_epu64(_mm512_setzero_si512(), av[0], vone);
+                for (int v = 1; v < 5; v++) {
+                    __m512i tw = vw5[(u * v) % 5];
+                    lo = _mm512_madd52lo_epu64(lo, av[v], tw);
+                    hi = _mm512_madd52hi_epu64(hi, av[v], tw);
+                }
+                __m512i yu = split_mont50_mul_lazy_avx512(split_mont50_reduce_acc_avx512(lo, hi), vw[u]);
+                _mm512_storeu_si512(p[u] + j, yu);
+                vw[u] = split_mont50_mul_lazy_avx512(vw[u], vs[u]);
+            }
+        }
+        for (int u = 0; u < 5; u++)
+            split_ntt_fwd_pow2(p[u], M, plan);
+        return;
+    }
+#endif
+}
+
+static void split_ntt_inv_pow2(uint64_t *a, slong L, const split_ntt_plan_t *plan,
+    int apply_scale, int cancel_R_inv)
 {
     int k = split_log2_pow2(L);
     uint64_t scale_mont = cancel_R_inv ? plan->inv_len_r2_mont[k] : plan->inv_len_mont[k];
@@ -523,11 +736,13 @@ static void split_ntt_inv(uint64_t *a, slong L, const split_ntt_plan_t *plan, in
                 m >>= 1;
             }
 
-            __m512i vscale = _mm512_set1_epi64(scale_mont);
-            for (slong i = 0; i < L; i += 8) {
-                __m512i r = split_mont50_mul_lazy_avx512(_mm512_loadu_si512(a + i), vscale);
-                r = _mm512_min_epu64(r, _mm512_sub_epi64(r, vP));
-                _mm512_storeu_si512(a + i, r);
+            if (apply_scale) {
+                __m512i vscale = _mm512_set1_epi64(scale_mont);
+                for (slong i = 0; i < L; i += 8) {
+                    __m512i r = split_mont50_mul_lazy_avx512(_mm512_loadu_si512(a + i), vscale);
+                    r = _mm512_min_epu64(r, _mm512_sub_epi64(r, vP));
+                    _mm512_storeu_si512(a + i, r);
+                }
             }
             return;
         }
@@ -550,8 +765,10 @@ static void split_ntt_inv(uint64_t *a, slong L, const split_ntt_plan_t *plan, in
             h <<= 1;
             m >>= 1;
         }
-        for (slong i = 0; i < L; i++)
-            a[i] = split_mont50_mul(a[i], scale_mont);
+        if (apply_scale) {
+            for (slong i = 0; i < L; i++)
+                a[i] = split_mont50_mul(a[i], scale_mont);
+        }
         return;
     }
 #endif
@@ -577,8 +794,126 @@ static void split_ntt_inv(uint64_t *a, slong L, const split_ntt_plan_t *plan, in
         h <<= 1;
         m >>= 1;
     }
-    for (slong i = 0; i < L; i++)
-        a[i] = split_mont62_mul(a[i], scale_mont);
+    if (apply_scale) {
+        for (slong i = 0; i < L; i++)
+            a[i] = split_mont62_mul(a[i], scale_mont);
+    }
+}
+
+static void split_ntt_inv(uint64_t *a, slong L, const split_ntt_plan_t *plan, int cancel_R_inv)
+{
+    int R, k;
+    slong M;
+    split_ntt_decompose(L, &R, &M, &k);
+    if (R == 1) {
+        split_ntt_inv_pow2(a, L, plan, 1, cancel_R_inv);
+        return;
+    }
+#if SPLIT_HAVE_AVX512_IFMA
+    const __m512i vP = _mm512_set1_epi64(SPLIT_P50);
+    const __m512i v2P = _mm512_set1_epi64(2 * SPLIT_P50);
+    const __m512i vone = _mm512_set1_epi64(plan->one_mont50);
+    if (R == 3) {
+        uint64_t *p0 = a, *p1 = a + M, *p2 = a + 2 * M;
+        split_ntt_inv_pow2(p0, M, plan, 0, 0);
+        split_ntt_inv_pow2(p1, M, plan, 0, 0);
+        split_ntt_inv_pow2(p2, M, plan, 0, 0);
+
+        __m512i vw1 = _mm512_loadu_si512(plan->wL3_inv_init[k][1]);
+        __m512i vw2 = _mm512_loadu_si512(plan->wL3_inv_init[k][2]);
+        const __m512i vs1 = _mm512_set1_epi64(plan->wL3_inv_step8[k][1]);
+        const __m512i vs2 = _mm512_set1_epi64(plan->wL3_inv_step8[k][2]);
+        const __m512i vw3_i1 = _mm512_set1_epi64(plan->w3_inv_mont[1]);
+        const __m512i vw3_i2 = _mm512_set1_epi64(plan->w3_inv_mont[2]);
+        const __m512i vscale = _mm512_set1_epi64(
+            cancel_R_inv ? plan->inv_len3_r2_mont[k] : plan->inv_len3_mont[k]);
+
+        for (slong j = 0; j < M; j += 8) {
+            __m512i b0 = _mm512_loadu_si512(p0 + j);
+            __m512i b1 = split_mont50_mul_lazy_avx512(_mm512_loadu_si512(p1 + j), vw1);
+            __m512i b2 = split_mont50_mul_lazy_avx512(_mm512_loadu_si512(p2 + j), vw2);
+
+            __m512i s0 = _mm512_add_epi64(b0, b1);
+            s0 = _mm512_min_epu64(s0, _mm512_sub_epi64(s0, v2P));
+            s0 = _mm512_add_epi64(s0, b2);
+            s0 = _mm512_min_epu64(s0, _mm512_sub_epi64(s0, v2P));
+            __m512i r0 = split_mont50_mul_lazy_avx512(s0, vscale);
+            r0 = _mm512_min_epu64(r0, _mm512_sub_epi64(r0, vP));
+
+            __m512i lo1 = _mm512_madd52lo_epu64(_mm512_setzero_si512(), b0, vone);
+            __m512i hi1 = _mm512_madd52hi_epu64(_mm512_setzero_si512(), b0, vone);
+            lo1 = _mm512_madd52lo_epu64(lo1, b1, vw3_i1);
+            hi1 = _mm512_madd52hi_epu64(hi1, b1, vw3_i1);
+            lo1 = _mm512_madd52lo_epu64(lo1, b2, vw3_i2);
+            hi1 = _mm512_madd52hi_epu64(hi1, b2, vw3_i2);
+            __m512i r1 = split_mont50_mul_lazy_avx512(split_mont50_reduce_acc_avx512(lo1, hi1), vscale);
+            r1 = _mm512_min_epu64(r1, _mm512_sub_epi64(r1, vP));
+
+            __m512i lo2 = _mm512_madd52lo_epu64(_mm512_setzero_si512(), b0, vone);
+            __m512i hi2 = _mm512_madd52hi_epu64(_mm512_setzero_si512(), b0, vone);
+            lo2 = _mm512_madd52lo_epu64(lo2, b1, vw3_i2);
+            hi2 = _mm512_madd52hi_epu64(hi2, b1, vw3_i2);
+            lo2 = _mm512_madd52lo_epu64(lo2, b2, vw3_i1);
+            hi2 = _mm512_madd52hi_epu64(hi2, b2, vw3_i1);
+            __m512i r2 = split_mont50_mul_lazy_avx512(split_mont50_reduce_acc_avx512(lo2, hi2), vscale);
+            r2 = _mm512_min_epu64(r2, _mm512_sub_epi64(r2, vP));
+
+            _mm512_storeu_si512(p0 + j, r0);
+            _mm512_storeu_si512(p1 + j, r1);
+            _mm512_storeu_si512(p2 + j, r2);
+
+            vw1 = split_mont50_mul_lazy_avx512(vw1, vs1);
+            vw2 = split_mont50_mul_lazy_avx512(vw2, vs2);
+        }
+        return;
+    }
+    if (R == 5) {
+        uint64_t *p[5] = { a, a + M, a + 2 * M, a + 3 * M, a + 4 * M };
+        for (int u = 0; u < 5; u++)
+            split_ntt_inv_pow2(p[u], M, plan, 0, 0);
+
+        __m512i vw[5], vs[5], vw5_i[5];
+        for (int u = 1; u < 5; u++) {
+            vw[u] = _mm512_loadu_si512(plan->wL5_inv_init[k][u]);
+            vs[u] = _mm512_set1_epi64(plan->wL5_inv_step8[k][u]);
+            vw5_i[u] = _mm512_set1_epi64(plan->w5_inv_mont[u]);
+        }
+        const __m512i vscale = _mm512_set1_epi64(
+            cancel_R_inv ? plan->inv_len5_r2_mont[k] : plan->inv_len5_mont[k]);
+
+        for (slong j = 0; j < M; j += 8) {
+            __m512i bu[5];
+            bu[0] = _mm512_loadu_si512(p[0] + j);
+            for (int u = 1; u < 5; u++) {
+                bu[u] = split_mont50_mul_lazy_avx512(_mm512_loadu_si512(p[u] + j), vw[u]);
+                vw[u] = split_mont50_mul_lazy_avx512(vw[u], vs[u]);
+            }
+
+            __m512i s0 = bu[0];
+            for (int u = 1; u < 5; u++) {
+                s0 = _mm512_add_epi64(s0, bu[u]);
+                s0 = _mm512_min_epu64(s0, _mm512_sub_epi64(s0, v2P));
+            }
+            __m512i r0 = split_mont50_mul_lazy_avx512(s0, vscale);
+            r0 = _mm512_min_epu64(r0, _mm512_sub_epi64(r0, vP));
+            _mm512_storeu_si512(p[0] + j, r0);
+
+            for (int v = 1; v < 5; v++) {
+                __m512i lo = _mm512_madd52lo_epu64(_mm512_setzero_si512(), bu[0], vone);
+                __m512i hi = _mm512_madd52hi_epu64(_mm512_setzero_si512(), bu[0], vone);
+                for (int u = 1; u < 5; u++) {
+                    __m512i tw = vw5_i[(u * v) % 5];
+                    lo = _mm512_madd52lo_epu64(lo, bu[u], tw);
+                    hi = _mm512_madd52hi_epu64(hi, bu[u], tw);
+                }
+                __m512i rv = split_mont50_mul_lazy_avx512(split_mont50_reduce_acc_avx512(lo, hi), vscale);
+                rv = _mm512_min_epu64(rv, _mm512_sub_epi64(rv, vP));
+                _mm512_storeu_si512(p[v] + j, rv);
+            }
+        }
+        return;
+    }
+#endif
 }
 
 /* =========================================================================
@@ -962,7 +1297,7 @@ static dr_mq_split_status split_solve_exhaustive(ulong *root, const split_qsys_t
  * ========================================================================= */
 
 #define SPLIT_CDQ_BASE_CUTOFF 32
-#define SPLIT_CDQ_CACHE_MAX_L 2048
+#define SPLIT_CDQ_CACHE_MAX_L 1024
 
 typedef struct {
     slong n;               /* number of active variables k */
@@ -971,9 +1306,13 @@ typedef struct {
     slong max_ntt_len;
     slong max_lift_ntt;
     slong max_cdq_ntt;
+    slong max_w;
     nmod_t mod;
     int triangular;        /* 1 => A_i = (X_i - X_{i+1})(X_i - 2 X_{i+1}), 0 => X_i^2 - X_i */
     int ntt_mode;          /* 2 => 50-bit AVX-512 IFMA, 1 => 62-bit scalar NTT, 0 => FLINT */
+
+    slong lift_steps[36];  /* backward-halving precision targets r_next */
+    int num_lift_steps;
 
     ulong *gC;             /* [n] */
     ulong *gL;             /* [n * n] */
@@ -995,14 +1334,6 @@ static void split_homotopy_ctx_init(split_homotopy_ctx_t *H, const split_qsys_t 
     H->num_q = num_q;
     H->m_prec = m_prec;
     H->triangular = triangular;
-    H->max_ntt_len = split_next_pow2(FLINT_MAX(2, 2 * (m_prec - 1)));
-    {
-        slong r_max = 1;
-        while (2 * r_max < m_prec)
-            r_max *= 2;
-        H->max_lift_ntt = 2 * r_max;
-        H->max_cdq_ntt = FLINT_MAX(64, r_max);
-    }
     H->mod = mod;
 
     unsigned __int128 pm1 = (unsigned __int128)(p - 1);
@@ -1027,6 +1358,56 @@ static void split_homotopy_ctx_init(split_homotopy_ctx_t *H, const split_qsys_t 
     } else {
         H->ntt_mode = 0;
     }
+
+    int allow_mr = (H->ntt_mode == 2);
+    H->max_ntt_len = split_choose_ntt_len(FLINT_MAX(2, 2 * (m_prec - 1)), allow_mr);
+
+    /* Forward power-of-two Newton schedule + mixed-radix cyclic middle-product top step:
+     * 1 -> 2 -> 4 -> ... -> 2^k -> (m_prec - 1) -> m_prec.
+     * Preserves 100% power-of-two CDQ balance & zero K_cache invalidation on all 2^j steps,
+     * while the top step r = 2^k -> m_prec - 1 uses L_res = choose_ntt_len(m_prec - 1)
+     * (cyclic aliases land in [0, 2*r - 1 - L_res] <= [0, r - 2], disjoint from [r, m_prec - 2]!). */
+    H->num_lift_steps = 0;
+    if (m_prec > 1) {
+        slong cur = 2;
+        while (cur < m_prec - 1) {
+            H->lift_steps[H->num_lift_steps++] = cur;
+            cur <<= 1;
+        }
+        if (m_prec - 1 > 1 &&
+            (H->num_lift_steps == 0 || H->lift_steps[H->num_lift_steps - 1] < m_prec - 1)) {
+            H->lift_steps[H->num_lift_steps++] = m_prec - 1;
+        }
+        H->lift_steps[H->num_lift_steps++] = m_prec;
+    }
+
+    slong max_lift = 64;
+    slong max_cdq = 64;
+    slong max_w = 4;
+    slong r_sim = 1;
+    for (int si = 0; si < H->num_lift_steps; si++) {
+        slong rn = H->lift_steps[si];
+        slong w = rn - r_sim;
+        if (w > max_w)
+            max_w = w;
+        if (w > 1) {
+            slong Lr = split_choose_ntt_len(rn, allow_mr);
+            if (Lr > max_lift)
+                max_lift = Lr;
+            if (w > SPLIT_CDQ_BASE_CUTOFF) {
+                int lg = split_log2_pow2(w) - 1;
+                slong Lc = (slong)2 << lg;
+                if (Lc > max_cdq)
+                    max_cdq = Lc;
+                if (Lc > max_lift)
+                    max_lift = Lc;
+            }
+        }
+        r_sim = rn;
+    }
+    H->max_lift_ntt = max_lift;
+    H->max_cdq_ntt = max_cdq;
+    H->max_w = max_w + 2;
 
     H->gC = flint_malloc((size_t)n * sizeof(ulong));
     H->gL = flint_malloc((size_t)(n * n) * sizeof(ulong));
@@ -1078,10 +1459,12 @@ static void split_homotopy_ctx_init(split_homotopy_ctx_t *H, const split_qsys_t 
         }
     }
 
-    if (H->ntt_mode > 0)
-        split_ntt_plan_init(&H->ntt, H->max_ntt_len, H->ntt_mode == 2);
-    else
+    if (H->ntt_mode > 0) {
+        slong plan_max = FLINT_MAX(H->max_ntt_len, FLINT_MAX(H->max_lift_ntt, H->max_cdq_ntt));
+        split_ntt_plan_init(&H->ntt, plan_max, H->ntt_mode == 2);
+    } else {
         memset(&H->ntt, 0, sizeof(H->ntt));
+    }
 }
 
 static void split_homotopy_ctx_clear(split_homotopy_ctx_t *H)
@@ -1108,17 +1491,20 @@ typedef struct {
     uint64_t *Ahat1;
     uint64_t *tAhat1;
 
+    slong cur_r;
     uint64_t *K_cache[8];
     int K_ready[8];
+    slong K_valid_r[8];
 } split_branch_ws_t;
 
 static void split_branch_ws_init(split_branch_ws_t *W, const split_homotopy_ctx_t *H)
 {
     slong n = H->n;
     slong m = H->m_prec;
-    slong half_m = FLINT_MAX(4, H->max_lift_ntt / 2 + 2);
+    slong half_m = H->max_w;
     slong L_lift = H->max_lift_ntt;
     slong L_cdq = H->max_cdq_ntt;
+    slong L_hhat = FLINT_MAX(L_lift, 2 * SPLIT_CDQ_CACHE_MAX_L);
 
     memset(W, 0, sizeof(*W));
     W->X = flint_malloc((size_t)(n * m) * sizeof(ulong));
@@ -1128,7 +1514,7 @@ static void split_branch_ws_init(split_branch_ws_t *W, const split_homotopy_ctx_
 
     if (H->ntt_mode > 0) {
         W->Xhat = flint_malloc((size_t)(n * L_lift) * sizeof(uint64_t));
-        W->Hhat = flint_malloc((size_t)(n * L_lift) * sizeof(uint64_t));
+        W->Hhat = flint_malloc((size_t)(n * L_hhat) * sizeof(uint64_t));
         W->Ahat1 = flint_malloc((size_t)L_cdq * sizeof(uint64_t));
         W->tAhat1 = flint_malloc((size_t)L_cdq * sizeof(uint64_t));
 
@@ -1196,23 +1582,107 @@ static void split_cdq_prepare_K(const split_homotopy_ctx_t *H,
     ulong p = H->mod.n;
     ulong pm3 = (p >= 3) ? (p - 3) : 0;
     uint64_t *Kc = W->K_cache[slot];
-    memset(Kc, 0, (size_t)(n * n * L) * sizeof(uint64_t));
+    slong c_len = FLINT_MIN(L, W->cur_r);
 
+#if SPLIT_HAVE_AVX512_IFMA
+    if (H->ntt_mode == 2) {
+        /* Fused L1-cache-resident preparation:
+         * 1. Forward-NTT all n variables Ah_all and tAh_all into W->Hhat (<= 2*n*1024*8 <= 256 KB).
+         * 2. For each (i, j) and 8-wide frequency block, fuse all a = 0..n-1 with IFMA and write Kc ONCE! */
+        uint64_t *Ah_all = W->Hhat;
+        uint64_t *tAh_all = W->Hhat + n * L;
+        for (slong a = 0; a < n; a++) {
+            const ulong *Xa = W->X + a * m;
+            uint64_t *Ah = Ah_all + a * L;
+            uint64_t *tAh = tAh_all + a * L;
+            for (slong k = 0; k < c_len; k++)
+                Ah[k] = Xa[k];
+            if (c_len < L)
+                memset(Ah + c_len, 0, (size_t)(L - c_len) * sizeof(uint64_t));
+            tAh[0] = 0;
+            slong t_len = FLINT_MIN(L - 1, W->cur_r);
+            for (slong k = 1; k <= t_len; k++)
+                tAh[k] = Xa[k - 1];
+            if (t_len + 1 < L)
+                memset(tAh + t_len + 1, 0, (size_t)(L - 1 - t_len) * sizeof(uint64_t));
+            split_ntt_fwd(Ah, L, &H->ntt);
+            split_ntt_fwd(tAh, L, &H->ntt);
+        }
+
+        const __m512i v2 = _mm512_set1_epi64(2);
+        const __m512i v4 = _mm512_set1_epi64(4);
+        const __m512i vpm3 = _mm512_set1_epi64(pm3);
+
+        for (slong i = 0; i < n; i++) {
+            for (slong j = 0; j < n; j++) {
+                uint64_t *K_ij = Kc + (i * n + j) * L;
+                const ulong *gm_row = H->gM + (i * n + j) * n;
+                for (slong idx = 0; idx < L; idx += 8) {
+                    __m512i lo = _mm512_setzero_si512();
+                    __m512i hi = _mm512_setzero_si512();
+                    for (slong a = 0; a < n; a++) {
+                        ulong gm = gm_row[a];
+                        if (!gm) continue;
+                        __m512i vgm = _mm512_set1_epi64(gm);
+                        __m512i vt = _mm512_loadu_si512(tAh_all + a * L + idx);
+                        lo = _mm512_madd52lo_epu64(lo, vgm, vt);
+                        hi = _mm512_madd52hi_epu64(hi, vgm, vt);
+                    }
+                    if (!H->triangular) {
+                        if (i == j) {
+                            __m512i va = _mm512_loadu_si512(Ah_all + i * L + idx);
+                            lo = _mm512_madd52lo_epu64(lo, v2, va);
+                            hi = _mm512_madd52hi_epu64(hi, v2, va);
+                        }
+                    } else if (i < n - 1) {
+                        if (j == i) {
+                            __m512i va0 = _mm512_loadu_si512(Ah_all + i * L + idx);
+                            __m512i va1 = _mm512_loadu_si512(Ah_all + (i + 1) * L + idx);
+                            lo = _mm512_madd52lo_epu64(lo, v2, va0);
+                            hi = _mm512_madd52hi_epu64(hi, v2, va0);
+                            lo = _mm512_madd52lo_epu64(lo, vpm3, va1);
+                            hi = _mm512_madd52hi_epu64(hi, vpm3, va1);
+                        } else if (j == i + 1) {
+                            __m512i va0 = _mm512_loadu_si512(Ah_all + i * L + idx);
+                            __m512i va1 = _mm512_loadu_si512(Ah_all + (i + 1) * L + idx);
+                            lo = _mm512_madd52lo_epu64(lo, vpm3, va0);
+                            hi = _mm512_madd52hi_epu64(hi, vpm3, va0);
+                            lo = _mm512_madd52lo_epu64(lo, v4, va1);
+                            hi = _mm512_madd52hi_epu64(hi, v4, va1);
+                        }
+                    } else if (j == n - 1) {
+                        __m512i va = _mm512_loadu_si512(Ah_all + i * L + idx);
+                        lo = _mm512_madd52lo_epu64(lo, v2, va);
+                        hi = _mm512_madd52hi_epu64(hi, v2, va);
+                    }
+                    _mm512_storeu_si512(K_ij + idx, split_solinas50_reduce_plain_avx512(lo, hi));
+                }
+            }
+        }
+        W->K_ready[slot] = 1;
+        W->K_valid_r[slot] = W->cur_r;
+        return;
+    }
+#endif
+
+    memset(Kc, 0, (size_t)(n * n * L) * sizeof(uint64_t));
     for (slong a = 0; a < n; a++) {
         const ulong *Xa = W->X + a * m;
         uint64_t *Ah = W->Ahat1;
         uint64_t *tAh = W->tAhat1;
-        for (slong k = 0; k < L; k++)
+        for (slong k = 0; k < c_len; k++)
             Ah[k] = Xa[k];
+        if (c_len < L)
+            memset(Ah + c_len, 0, (size_t)(L - c_len) * sizeof(uint64_t));
         tAh[0] = 0;
-        for (slong k = 1; k < L; k++)
+        slong t_len = FLINT_MIN(L - 1, W->cur_r);
+        for (slong k = 1; k <= t_len; k++)
             tAh[k] = Xa[k - 1];
+        if (t_len + 1 < L)
+            memset(tAh + t_len + 1, 0, (size_t)(L - 1 - t_len) * sizeof(uint64_t));
         split_ntt_fwd(Ah, L, &H->ntt);
         split_ntt_fwd(tAh, L, &H->ntt);
 
-        /* J_A contribution of variable X_a:
-         * - row i = a: K[a, a] += 2 * X_a; if triangular && a < n - 1: K[a, a+1] += (p-3) * X_a
-         * - row i = a - 1 (triangular && a >= 1): K[a-1, a-1] += (p-3) * X_a; K[a-1, a] += 4 * X_a */
         split_add_scaled_ntt_vec(H, Kc + (a * n + a) * L, Ah, 2, L);
         if (H->triangular) {
             if (a + 1 < n)
@@ -1223,7 +1693,6 @@ static void split_cdq_prepare_K(const split_homotopy_ctx_t *H,
             }
         }
 
-        /* t * J_g contribution of variable X_a */
         for (slong i = 0; i < n; i++) {
             for (slong j = 0; j < n; j++) {
                 ulong gm = H->gM[(i * n + j) * n + a];
@@ -1233,6 +1702,7 @@ static void split_cdq_prepare_K(const split_homotopy_ctx_t *H,
         }
     }
     W->K_ready[slot] = 1;
+    W->K_valid_r[slot] = W->cur_r;
 }
 
 static void split_cdq_solve_ntt(const split_homotopy_ctx_t *H,
@@ -1279,6 +1749,65 @@ static void split_cdq_solve_ntt(const split_homotopy_ctx_t *H,
     slong w_hi = len - h;
 
     split_cdq_solve_ntt(H, W, w_total, l, h);
+
+    if (w_hi == 1) {
+        /* Direct O(n^2 * h) time-domain dot product for a single tail coefficient (skips 2*h NTTs!) */
+        slong m = H->m_prec;
+        ulong pm3 = (p >= 3) ? (p - 3) : 0;
+        ulong U_aj[64];
+        ulong row_sub[64];
+        memset(row_sub, 0, (size_t)n * sizeof(ulong));
+
+        for (slong j = 0; j < n; j++) {
+            const ulong *dj = W->delta + j * w_total + l;
+            for (slong a = 0; a < n; a++) {
+                const ulong *Xa = W->X + a * m;
+                unsigned __int128 acc = 0;
+                for (slong s = 0; s < h; s++)
+                    acc += (unsigned __int128)Xa[h - 1 - s] * (unsigned __int128)dj[s];
+                U_aj[a] = (ulong)(acc % p);
+            }
+            ulong dj_last = dj[h - 1];
+            for (slong i = 0; i < n; i++) {
+                ulong v = nmod_mul(H->gL[i * n + j], dj_last, mod);
+                const ulong *gm_row = H->gM + (i * n + j) * n;
+                for (slong a = 0; a < n; a++) {
+                    if (gm_row[a])
+                        v = nmod_addmul(v, gm_row[a], U_aj[a], mod);
+                }
+                row_sub[i] = nmod_add(row_sub[i], v, mod);
+            }
+        }
+        for (slong i = 0; i < n; i++) {
+            const ulong *Xi = W->X + i * m;
+            const ulong *di = W->delta + i * w_total + l;
+            if (!H->triangular || i == n - 1) {
+                unsigned __int128 acc = 0;
+                for (slong s = 0; s < h; s++)
+                    acc += (unsigned __int128)Xi[h - s] * (unsigned __int128)di[s];
+                ulong c = (ulong)(acc % p);
+                row_sub[i] = nmod_addmul(row_sub[i], 2 % p, c, mod);
+            } else {
+                const ulong *Xip1 = W->X + (i + 1) * m;
+                const ulong *dip1 = W->delta + (i + 1) * w_total + l;
+                unsigned __int128 a00 = 0, a10 = 0, a01 = 0, a11 = 0;
+                for (slong s = 0; s < h; s++) {
+                    a00 += (unsigned __int128)Xi[h - s] * (unsigned __int128)di[s];
+                    a10 += (unsigned __int128)Xip1[h - s] * (unsigned __int128)di[s];
+                    a01 += (unsigned __int128)Xi[h - s] * (unsigned __int128)dip1[s];
+                    a11 += (unsigned __int128)Xip1[h - s] * (unsigned __int128)dip1[s];
+                }
+                ulong v = row_sub[i];
+                v = nmod_addmul(v, 2 % p, (ulong)(a00 % p), mod);
+                v = nmod_addmul(v, pm3, (ulong)((a10 + a01) % p), mod);
+                v = nmod_addmul(v, 4 % p, (ulong)(a11 % p), mod);
+                row_sub[i] = v;
+            }
+            W->rhs[i * w_total + l + h] = nmod_sub(W->rhs[i * w_total + l + h], row_sub[i], mod);
+        }
+        split_cdq_solve_ntt(H, W, w_total, l + h, 1);
+        return;
+    }
 
     for (slong j = 0; j < n; j++) {
         uint64_t *Dh = W->Xhat + j * L;
@@ -1723,9 +2252,12 @@ static void split_lift_branch(const split_homotopy_ctx_t *H,
         }
     }
 
+    int allow_mr = (H->ntt_mode == 2);
     slong r = 1;
-    while (r < m) {
-        slong r_next = (2 * r <= m) ? (2 * r) : m;
+    for (int step_idx = 0; step_idx < H->num_lift_steps && r < m; step_idx++) {
+        slong r_next = H->lift_steps[step_idx];
+        if (r_next <= r)
+            continue;
         slong w = r_next - r;
 
         if (w == 1) {
@@ -1784,17 +2316,21 @@ static void split_lift_branch(const split_homotopy_ctx_t *H,
             continue;
         }
 
-        slong L_res = 2 * r;
+        slong L_res = split_choose_ntt_len(r_next, allow_mr);
         for (slong a = 0; a < n; a++) {
             uint64_t *Xh = W->Xhat + a * L_res;
             const ulong *Xa = W->X + a * m;
             for (slong k = 0; k < r; k++)
                 Xh[k] = Xa[k];
-            memset(Xh + r, 0, (size_t)r * sizeof(uint64_t));
+            memset(Xh + r, 0, (size_t)(L_res - r) * sizeof(uint64_t));
             split_ntt_fwd(Xh, L_res, &H->ntt);
         }
 
-        slong half_L = L_res >> 1;
+        int R_res, k_res;
+        slong M_res;
+        split_ntt_decompose(L_res, &R_res, &M_res, &k_res);
+        slong half_M = M_res >> 1;
+
 #if SPLIT_HAVE_AVX512_IFMA
         if (H->ntt_mode == 2 && L_res >= 8) {
             __m512i v_prods[512];
@@ -1803,14 +2339,21 @@ static void split_lift_branch(const split_homotopy_ctx_t *H,
             const __m512i v_two = _mm512_set1_epi64(2);
 
             for (slong idx = 0; idx < L_res; idx += 8) {
-                slong b0 = idx >> 1;
-                uint64_t c0 = H->ntt.tw_fwd[half_L + b0];
-                uint64_t c1 = H->ntt.tw_fwd[half_L + b0 + 1];
-                uint64_t c2 = H->ntt.tw_fwd[half_L + b0 + 2];
-                uint64_t c3 = H->ntt.tw_fwd[half_L + b0 + 3];
+                slong u_blk = (R_res == 1) ? 0 : (idx / M_res);
+                slong s_off = (R_res == 1) ? idx : (idx - u_blk * M_res);
+                slong b0 = s_off >> 1;
+                uint64_t c0 = H->ntt.tw_fwd[half_M + b0];
+                uint64_t c1 = H->ntt.tw_fwd[half_M + b0 + 1];
+                uint64_t c2 = H->ntt.tw_fwd[half_M + b0 + 2];
+                uint64_t c3 = H->ntt.tw_fwd[half_M + b0 + 3];
                 __m512i v_zeta = _mm512_setr_epi64(
                     c0, SPLIT_P50 - c0, c1, SPLIT_P50 - c1,
                     c2, SPLIT_P50 - c2, c3, SPLIT_P50 - c3);
+                if (u_blk > 0) {
+                    uint64_t wu_m = (R_res == 3) ? H->ntt.wL3_u_mont[k_res][u_blk] :
+                                                   H->ntt.wL5_u_mont[k_res][u_blk];
+                    v_zeta = split_mont50_mul_lazy_avx512(v_zeta, _mm512_set1_epi64(wu_m));
+                }
 
                 for (slong b = 0; b < n; b++) {
                     __m512i vxb = _mm512_loadu_si512(W->Xhat + b * L_res + idx);
@@ -1859,7 +2402,7 @@ static void split_lift_branch(const split_homotopy_ctx_t *H,
             uint64_t prods[512];
             uint64_t P_cur = H->ntt.P_mod;
             for (slong idx = 0; idx < L_res; idx++) {
-                uint64_t c_mont = H->ntt.tw_fwd[half_L + (idx >> 1)];
+                uint64_t c_mont = H->ntt.tw_fwd[half_M + ((idx % M_res) >> 1)];
                 uint64_t zeta_mont = (idx & 1) == 0 ? c_mont : (P_cur - c_mont);
 
                 for (slong b = 0; b < n; b++) {
@@ -1945,8 +2488,10 @@ static void split_lift_branch(const split_homotopy_ctx_t *H,
             }
         }
 
+        W->cur_r = r;
         for (int s = 0; s < 8; s++) {
-            if (((slong)64 << s) > r)
+            slong L_s = (slong)64 << s;
+            if (W->K_ready[s] && W->K_valid_r[s] < L_s)
                 W->K_ready[s] = 0;
         }
         split_cdq_solve_ntt(H, W, w, 0, w);
@@ -2406,14 +2951,29 @@ static void split_minitree_merge_flint(const split_homotopy_ctx_t *H,
     nmod_poly_clear(pr);
 }
 
+FLINT_FORCE_INLINE ulong split_buf_get(const void *buf, slong idx, int u16)
+{
+    return u16 ? (ulong)((const uint16_t *)buf)[idx] : ((const ulong *)buf)[idx];
+}
+
+FLINT_FORCE_INLINE void split_buf_set(void *buf, slong idx, ulong v, int u16)
+{
+    if (u16)
+        ((uint16_t *)buf)[idx] = (uint16_t)v;
+    else
+        ((ulong *)buf)[idx] = v;
+}
+
 static void split_extract_candidates(const split_qsys_t *sq,
-    ulong *cands, slong *cand_count_out, int *infinity_hit_out)
+    int num_proj, ulong *cands[3], slong cand_counts[3], int *infinity_hit_out)
 {
     slong n = sq->n;
     nmod_t mod = sq->mod;
     ulong p = mod.n;
     ulong D = 1UL << n;
     int triangular = (p >= 3);
+    int u16 = (p <= 65535);
+    size_t elem_sz = u16 ? sizeof(uint16_t) : sizeof(ulong);
     slong B_deg = (slong)((ulong)n * (D >> 1));
     /* Half precision m = B_deg + 1 = n * 2^{n-1} + 1 for all odd primes p >= 3! */
     slong m = triangular ? (B_deg + 1) : (2 * B_deg + 1);
@@ -2440,7 +3000,7 @@ static void split_extract_candidates(const split_qsys_t *sq,
     slong wave_chunks = 1;
     while (wave_chunks * B_chunk < 2 * nthreads &&
            (ulong)(wave_chunks * 2 * B_chunk) <= D &&
-           (size_t)(wave_chunks * 2 * B_chunk) * (size_t)m * sizeof(ulong) <= ((size_t)16 << 20))
+           (size_t)(wave_chunks * 2 * B_chunk) * (size_t)m * elem_sz <= ((size_t)8 << 20))
         wave_chunks *= 2;
     slong wave_branches = wave_chunks * B_chunk;
 
@@ -2448,18 +3008,27 @@ static void split_extract_candidates(const split_qsys_t *sq,
     for (int t = 0; t < nthreads; t++)
         split_branch_ws_init(&ws[t], &H);
 
-    ulong *tree_cur = flint_malloc((size_t)(wave_branches * m) * sizeof(ulong));
-    ulong *tree_nxt = flint_malloc((size_t)(wave_branches * m) * sizeof(ulong));
-
+    void *tree_cur[3] = {NULL, NULL, NULL};
+    void *acc_u[3] = {NULL, NULL, NULL};
+    int *is_cand[3] = {NULL, NULL, NULL};
     ulong U_batch_max = (p <= 512) ? p : 512;
-    ulong *acc_u = flint_malloc((size_t)(U_batch_max * m) * sizeof(ulong));
-    ulong *val_u = flint_malloc((size_t)(U_batch_max * m) * sizeof(ulong));
+
+    for (int pr = 0; pr < num_proj; pr++) {
+        tree_cur[pr] = flint_malloc((size_t)(wave_branches * m) * elem_sz);
+        acc_u[pr] = flint_malloc((size_t)(U_batch_max * m) * elem_sz);
+        is_cand[pr] = flint_calloc((size_t)p, sizeof(int));
+    }
+    void *tree_nxt = flint_malloc((size_t)(wave_branches * m) * elem_sz);
 
     uint64_t *wave_hat = (H.ntt_mode > 0) ?
         flint_malloc((size_t)(wave_branches * H.max_ntt_len) * sizeof(uint64_t)) : NULL;
     uint64_t **th_bufA = flint_malloc((size_t)nthreads * sizeof(uint64_t *));
     uint64_t **th_bufB = flint_malloc((size_t)nthreads * sizeof(uint64_t *));
+    ulong **th_vu = flint_malloc((size_t)nthreads * sizeof(ulong *));
+    ulong **th_acc = flint_malloc((size_t)nthreads * sizeof(ulong *));
     for (int t = 0; t < nthreads; t++) {
+        th_vu[t] = flint_malloc((size_t)m * sizeof(ulong));
+        th_acc[t] = flint_malloc((size_t)m * sizeof(ulong));
         if (H.ntt_mode > 0) {
             th_bufA[t] = flint_malloc((size_t)H.max_ntt_len * sizeof(uint64_t));
             th_bufB[t] = flint_malloc((size_t)H.max_ntt_len * sizeof(uint64_t));
@@ -2468,27 +3037,36 @@ static void split_extract_candidates(const split_qsys_t *sq,
         }
     }
 
-    int *is_cand = flint_calloc((size_t)p, sizeof(int));
     slong *ords = triangular ? NULL : flint_malloc((size_t)p * sizeof(slong));
 
     for (ulong u0 = 0; u0 < p; u0 += U_batch_max) {
         ulong u_cnt = FLINT_MIN(U_batch_max, p - u0);
 
-        if (triangular) {
-            /* Initialize acc_u[ui] directly to A(t) so no final multiplication is needed! */
-            for (ulong ui = 0; ui < u_cnt; ui++)
-                memcpy(acc_u + ui * m, A_poly, (size_t)m * sizeof(ulong));
-        } else {
-            memset(acc_u, 0, (size_t)(u_cnt * m) * sizeof(ulong));
-            for (ulong ui = 0; ui < u_cnt; ui++)
-                acc_u[ui * m + 0] = 1;
+        for (int pr = 0; pr < num_proj; pr++) {
+            if (triangular) {
+                if (u16) {
+                    uint16_t *ap = (uint16_t *)acc_u[pr];
+                    for (slong t = 0; t < m; t++)
+                        ap[t] = (uint16_t)A_poly[t];
+                    for (ulong ui = 1; ui < u_cnt; ui++)
+                        memcpy(ap + ui * m, ap, (size_t)m * sizeof(uint16_t));
+                } else {
+                    ulong *ap = (ulong *)acc_u[pr];
+                    for (ulong ui = 0; ui < u_cnt; ui++)
+                        memcpy(ap + ui * m, A_poly, (size_t)m * sizeof(ulong));
+                }
+            } else {
+                memset(acc_u[pr], 0, (size_t)(u_cnt * m) * elem_sz);
+                for (ulong ui = 0; ui < u_cnt; ui++)
+                    split_buf_set(acc_u[pr], (slong)(ui * (ulong)m), 1, u16);
+            }
         }
 
         for (ulong b_base = 0; b_base < D; b_base += (ulong)wave_branches) {
             slong cur_branches = (slong)FLINT_MIN((ulong)wave_branches, D - b_base);
             slong cur_chunks = cur_branches / B_chunk;
 
-            /* Phase 1: Lift cur_branches independent 1D branches in parallel */
+            /* Phase 1: Lift cur_branches independent 1D branches in parallel (shared across all num_proj!) */
 #ifdef _OPENMP
             #pragma omp parallel num_threads(nthreads) if (nthreads > 1)
 #endif
@@ -2501,47 +3079,187 @@ static void split_extract_candidates(const split_qsys_t *sq,
 #endif
                 for (slong bi = 0; bi < cur_branches; bi++) {
                     split_lift_branch(&H, &ws[tid], b_base + (ulong)bi);
-                    const ulong *yb = ws[tid].X + (n - 1) * m;
-                    ulong *leaf = tree_cur + bi * m;
-                    for (slong t = 0; t < m; t++)
-                        leaf[t] = yb[t] ? (p - yb[t]) : 0;
+                    for (int pr = 0; pr < num_proj; pr++) {
+                        const ulong *yb = ws[tid].X + (n - 1 - pr) * m;
+                        if (u16) {
+                            uint16_t *leaf = (uint16_t *)tree_cur[pr] + bi * m;
+                            for (slong t = 0; t < m; t++)
+                                leaf[t] = (uint16_t)(yb[t] ? (p - yb[t]) : 0);
+                        } else {
+                            ulong *leaf = (ulong *)tree_cur[pr] + bi * m;
+                            for (slong t = 0; t < m; t++)
+                                leaf[t] = yb[t] ? (p - yb[t]) : 0;
+                        }
+                    }
                 }
             }
 
-            /* Phase 2: Build mini-trees of degree B_chunk across all cur_chunks */
-            slong d = 1;
-            slong nodes = cur_branches;
-            while (d < B_chunk) {
-                slong pairs = nodes / 2;
-                if (H.ntt_mode == 0) {
+            /* Phase 2 & 3: Build mini-trees and accumulate chunk evaluations for each projected coordinate */
+            for (int pr = 0; pr < num_proj; pr++) {
+                slong d = 1;
+                slong nodes = cur_branches;
+                while (d < B_chunk) {
+                    slong pairs = nodes / 2;
+                    if (H.ntt_mode == 0) {
 #ifdef _OPENMP
-                    #pragma omp parallel for schedule(static) num_threads(nthreads) if (nthreads > 1 && pairs > 1)
+                        #pragma omp parallel for schedule(static) num_threads(nthreads) if (nthreads > 1 && pairs > 1)
 #endif
-                    for (slong pi = 0; pi < pairs; pi++) {
-                        const ulong *Lp = tree_cur + (2 * pi) * d * m;
-                        const ulong *Rp = tree_cur + (2 * pi + 1) * d * m;
-                        ulong *Dp = tree_nxt + pi * (2 * d) * m;
-                        split_minitree_merge_flint(&H, Dp, Lp, Rp, d);
-                    }
-                } else {
-                    slong L_ntt = H.max_ntt_len;
-                    slong m0 = m - 1;
-                    slong total_in = cur_branches;
+                        for (slong pi = 0; pi < pairs; pi++) {
+                            ulong *L_tmp = flint_malloc((size_t)(d * m) * sizeof(ulong));
+                            ulong *R_tmp = flint_malloc((size_t)(d * m) * sizeof(ulong));
+                            ulong *D_tmp = flint_malloc((size_t)(2 * d * m) * sizeof(ulong));
+                            for (slong t = 0; t < d * m; t++) {
+                                L_tmp[t] = split_buf_get(tree_cur[pr], (2 * pi) * d * m + t, u16);
+                                R_tmp[t] = split_buf_get(tree_cur[pr], (2 * pi + 1) * d * m + t, u16);
+                            }
+                            split_minitree_merge_flint(&H, D_tmp, L_tmp, R_tmp, d);
+                            for (slong t = 0; t < 2 * d * m; t++)
+                                split_buf_set(tree_nxt, pi * (2 * d) * m + t, D_tmp[t], u16);
+                            flint_free(L_tmp);
+                            flint_free(R_tmp);
+                            flint_free(D_tmp);
+                        }
+                    } else {
+                        slong L_ntt = H.max_ntt_len;
+                        slong m0 = m - 1;
+                        slong total_in = cur_branches;
 #ifdef _OPENMP
-                    #pragma omp parallel for schedule(static) num_threads(nthreads) if (nthreads > 1)
+                        #pragma omp parallel for schedule(static) num_threads(nthreads) if (nthreads > 1)
 #endif
-                    for (slong idx_in = 0; idx_in < total_in; idx_in++) {
-                        const ulong *src = tree_cur + idx_in * m;
-                        uint64_t *dst_h = wave_hat + idx_in * L_ntt;
-                        for (slong t = 0; t < m0; t++)
-                            dst_h[t] = src[t];
-                        memset(dst_h + m0, 0, (size_t)(L_ntt - m0) * sizeof(uint64_t));
-                        split_ntt_fwd(dst_h, L_ntt, &H.ntt);
-                    }
+                        for (slong idx_in = 0; idx_in < total_in; idx_in++) {
+                            uint64_t *dst_h = wave_hat + idx_in * L_ntt;
+                            if (u16) {
+                                const uint16_t *src = (const uint16_t *)tree_cur[pr] + idx_in * m;
+                                for (slong t = 0; t < m0; t++)
+                                    dst_h[t] = src[t];
+                            } else {
+                                const ulong *src = (const ulong *)tree_cur[pr] + idx_in * m;
+                                for (slong t = 0; t < m0; t++)
+                                    dst_h[t] = src[t];
+                            }
+                            memset(dst_h + m0, 0, (size_t)(L_ntt - m0) * sizeof(uint64_t));
+                            split_ntt_fwd(dst_h, L_ntt, &H.ntt);
+                        }
 
-                    slong total_out = pairs * (2 * d);
+                        slong total_out = pairs * (2 * d);
 #ifdef _OPENMP
-                    #pragma omp parallel num_threads(nthreads) if (nthreads > 1)
+                        #pragma omp parallel num_threads(nthreads) if (nthreads > 1)
+#endif
+                        {
+#ifdef _OPENMP
+                            int tid = omp_get_thread_num();
+                            #pragma omp for schedule(static)
+#else
+                            int tid = 0;
+#endif
+                            for (slong out_idx = 0; out_idx < total_out; out_idx++) {
+                                slong pi = out_idx / (2 * d);
+                                slong s = out_idx % (2 * d);
+                                slong L_off = (2 * pi) * d * m;
+                                slong R_off = (2 * pi + 1) * d * m;
+                                const uint64_t *L_hat = wave_hat + (2 * pi) * d * L_ntt;
+                                const uint64_t *R_hat = wave_hat + (2 * pi + 1) * d * L_ntt;
+                                slong D_off = (pi * (2 * d) + s) * m;
+
+                                if (s == 2 * d - 1) {
+                                    slong lp_off = L_off + (s - d) * m;
+                                    slong rp_off = R_off + (s - d) * m;
+                                    for (slong t = 0; t < m; t++) {
+                                        ulong lv = split_buf_get(tree_cur[pr], lp_off + t, u16);
+                                        ulong rv = split_buf_get(tree_cur[pr], rp_off + t, u16);
+                                        split_buf_set(tree_nxt, D_off + t, nmod_add(lv, rv, mod), u16);
+                                    }
+                                } else {
+                                    uint64_t *Ph = th_bufA[tid];
+                                    slong j_lo = FLINT_MAX(0, s - (d - 1));
+                                    slong j_hi = FLINT_MIN(d - 1, s);
+#if SPLIT_HAVE_AVX512_IFMA
+                                    if (H.ntt_mode == 2 && L_ntt >= 8) {
+                                        for (slong idx = 0; idx < L_ntt; idx += 8) {
+                                            __m512i lo = _mm512_setzero_si512();
+                                            __m512i hi = _mm512_setzero_si512();
+                                            for (slong j = j_lo; j <= j_hi; j++) {
+                                                slong k = s - j;
+                                                __m512i vl = _mm512_loadu_si512(L_hat + j * L_ntt + idx);
+                                                __m512i vr = _mm512_loadu_si512(R_hat + k * L_ntt + idx);
+                                                lo = _mm512_madd52lo_epu64(lo, vl, vr);
+                                                hi = _mm512_madd52hi_epu64(hi, vl, vr);
+                                            }
+                                            _mm512_storeu_si512(Ph + idx, split_mont50_reduce_acc_avx512(lo, hi));
+                                        }
+                                    } else
+#endif
+                                    {
+                                        for (slong idx = 0; idx < L_ntt; idx++) {
+                                            unsigned __int128 acc = 0;
+                                            for (slong j = j_lo; j <= j_hi; j++) {
+                                                slong k = s - j;
+                                                acc += (H.ntt_mode == 2) ?
+                                                    split_mont50_mul_lazy(L_hat[j * L_ntt + idx], R_hat[k * L_ntt + idx]) :
+                                                    split_mont62_mul_lazy(L_hat[j * L_ntt + idx], R_hat[k * L_ntt + idx]);
+                                            }
+                                            Ph[idx] = (H.ntt_mode == 2) ? (uint64_t)(acc % SPLIT_P50) : split_mod_ntt128(acc);
+                                        }
+                                    }
+                                    split_ntt_inv(Ph, L_ntt, &H.ntt, 1);
+
+                                    if (s < d) {
+                                        if (u16) {
+                                            uint16_t *ds16 = (uint16_t *)tree_nxt + D_off;
+                                            for (slong t = 0; t < m; t++) {
+                                                ulong r_red;
+                                                NMOD_RED(r_red, Ph[t], mod);
+                                                ds16[t] = (uint16_t)r_red;
+                                            }
+                                        } else {
+                                            ulong *ds64 = (ulong *)tree_nxt + D_off;
+                                            for (slong t = 0; t < m; t++) {
+                                                ulong r_red;
+                                                NMOD_RED(r_red, Ph[t], mod);
+                                                ds64[t] = r_red;
+                                            }
+                                        }
+                                    } else {
+                                        slong lp_off = L_off + (s - d) * m;
+                                        slong rp_off = R_off + (s - d) * m;
+                                        for (slong t = 0; t < m; t++) {
+                                            ulong lv = split_buf_get(tree_cur[pr], lp_off + t, u16);
+                                            ulong rv = split_buf_get(tree_cur[pr], rp_off + t, u16);
+                                            ulong cross = nmod_add(lv, rv, mod);
+                                            ulong r_red;
+                                            NMOD_RED(r_red, Ph[t], mod);
+                                            split_buf_set(tree_nxt, D_off + t, nmod_add(cross, r_red, mod), u16);
+                                        }
+                                    }
+                                    if (m >= 2) {
+                                        ulong tail = split_buf_get(tree_nxt, D_off + m - 1, u16);
+                                        for (slong j = j_lo; j <= j_hi; j++) {
+                                            slong k = s - j;
+                                            tail = nmod_addmul(tail,
+                                                split_buf_get(tree_cur[pr], L_off + j * m + m - 1, u16),
+                                                split_buf_get(tree_cur[pr], R_off + k * m + 0, u16), mod);
+                                            tail = nmod_addmul(tail,
+                                                split_buf_get(tree_cur[pr], L_off + j * m + 0, u16),
+                                                split_buf_get(tree_cur[pr], R_off + k * m + m - 1, u16), mod);
+                                        }
+                                        split_buf_set(tree_nxt, D_off + m - 1, tail, u16);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    void *tmp_ptr = tree_cur[pr];
+                    tree_cur[pr] = tree_nxt;
+                    tree_nxt = tmp_ptr;
+                    d *= 2;
+                    nodes = pairs;
+                }
+
+                /* Phase 3: Evaluate chunk polynomials at u in [u0, u0 + u_cnt) using thread-local vu! */
+                for (slong ci = 0; ci < cur_chunks; ci++) {
+                    slong cpoly_off = ci * B_chunk * m;
+#ifdef _OPENMP
+                    #pragma omp parallel num_threads(nthreads) if (nthreads > 1 && u_cnt > 1)
 #endif
                     {
 #ifdef _OPENMP
@@ -2550,120 +3268,40 @@ static void split_extract_candidates(const split_qsys_t *sq,
 #else
                         int tid = 0;
 #endif
-                        for (slong out_idx = 0; out_idx < total_out; out_idx++) {
-                            slong pi = out_idx / (2 * d);
-                            slong s = out_idx % (2 * d);
-                            const ulong *L_poly = tree_cur + (2 * pi) * d * m;
-                            const ulong *R_poly = tree_cur + (2 * pi + 1) * d * m;
-                            const uint64_t *L_hat = wave_hat + (2 * pi) * d * L_ntt;
-                            const uint64_t *R_hat = wave_hat + (2 * pi + 1) * d * L_ntt;
-                            ulong *ds = tree_nxt + (pi * (2 * d) + s) * m;
+                        for (ulong ui = 0; ui < u_cnt; ui++) {
+                            ulong u = u0 + ui;
+                            ulong *vu = th_vu[tid];
+                            ulong *ac = th_acc[tid];
+                            ulong upow[65];
+                            upow[0] = 1;
+                            for (slong j = 1; j <= B_chunk; j++)
+                                upow[j] = nmod_mul(upow[j - 1], u, mod);
 
-                            if (s == 2 * d - 1) {
-                                const ulong *Lp = L_poly + (s - d) * m;
-                                const ulong *Rp = R_poly + (s - d) * m;
+                            if (u16) {
+                                const uint16_t *cp16 = (const uint16_t *)tree_cur[pr] + cpoly_off;
+                                uint16_t *au16 = (uint16_t *)acc_u[pr] + ui * (ulong)m;
+                                for (slong t = 0; t < m; t++) {
+                                    uint64_t acc = (t == 0) ? upow[B_chunk] : 0;
+                                    for (slong j = 0; j < B_chunk; j++)
+                                        acc += (uint64_t)cp16[j * m + t] * (uint64_t)upow[j];
+                                    vu[t] = (ulong)(acc % p);
+                                    ac[t] = au16[t];
+                                }
+                                split_series_mullow_inplace(&H, ac, vu, th_bufA[tid], th_bufB[tid]);
                                 for (slong t = 0; t < m; t++)
-                                    ds[t] = nmod_add(Lp[t], Rp[t], mod);
+                                    au16[t] = (uint16_t)ac[t];
                             } else {
-                                uint64_t *Ph = th_bufA[tid];
-                                slong j_lo = FLINT_MAX(0, s - (d - 1));
-                                slong j_hi = FLINT_MIN(d - 1, s);
-#if SPLIT_HAVE_AVX512_IFMA
-                                if (H.ntt_mode == 2 && L_ntt >= 8) {
-                                    for (slong idx = 0; idx < L_ntt; idx += 8) {
-                                        __m512i lo = _mm512_setzero_si512();
-                                        __m512i hi = _mm512_setzero_si512();
-                                        for (slong j = j_lo; j <= j_hi; j++) {
-                                            slong k = s - j;
-                                            __m512i vl = _mm512_loadu_si512(L_hat + j * L_ntt + idx);
-                                            __m512i vr = _mm512_loadu_si512(R_hat + k * L_ntt + idx);
-                                            lo = _mm512_madd52lo_epu64(lo, vl, vr);
-                                            hi = _mm512_madd52hi_epu64(hi, vl, vr);
-                                        }
-                                        _mm512_storeu_si512(Ph + idx, split_mont50_reduce_acc_avx512(lo, hi));
-                                    }
-                                } else
-#endif
-                                {
-                                    for (slong idx = 0; idx < L_ntt; idx++) {
-                                        unsigned __int128 acc = 0;
-                                        for (slong j = j_lo; j <= j_hi; j++) {
-                                            slong k = s - j;
-                                            acc += (H.ntt_mode == 2) ?
-                                                split_mont50_mul_lazy(L_hat[j * L_ntt + idx], R_hat[k * L_ntt + idx]) :
-                                                split_mont62_mul_lazy(L_hat[j * L_ntt + idx], R_hat[k * L_ntt + idx]);
-                                        }
-                                        Ph[idx] = (H.ntt_mode == 2) ? (uint64_t)(acc % SPLIT_P50) : split_mod_ntt128(acc);
-                                    }
+                                const ulong *cp64 = (const ulong *)tree_cur[pr] + cpoly_off;
+                                ulong *au64 = (ulong *)acc_u[pr] + ui * (ulong)m;
+                                for (slong t = 0; t < m; t++) {
+                                    unsigned __int128 acc = (t == 0) ? upow[B_chunk] : 0;
+                                    for (slong j = 0; j < B_chunk; j++)
+                                        acc += (unsigned __int128)cp64[j * m + t] * (unsigned __int128)upow[j];
+                                    vu[t] = (ulong)(acc % p);
                                 }
-                                split_ntt_inv(Ph, L_ntt, &H.ntt, 1);
-
-                                if (s < d) {
-                                    for (slong t = 0; t < m; t++) {
-                                        ulong r_red;
-                                        NMOD_RED(r_red, Ph[t], mod);
-                                        ds[t] = r_red;
-                                    }
-                                } else {
-                                    const ulong *Lp = L_poly + (s - d) * m;
-                                    const ulong *Rp = R_poly + (s - d) * m;
-                                    for (slong t = 0; t < m; t++) {
-                                        ulong cross = nmod_add(Lp[t], Rp[t], mod);
-                                        ulong r_red;
-                                        NMOD_RED(r_red, Ph[t], mod);
-                                        ds[t] = nmod_add(cross, r_red, mod);
-                                    }
-                                }
-                                if (m >= 2) {
-                                    ulong tail = ds[m - 1];
-                                    for (slong j = j_lo; j <= j_hi; j++) {
-                                        slong k = s - j;
-                                        tail = nmod_addmul(tail, L_poly[j * m + m - 1], R_poly[k * m + 0], mod);
-                                        tail = nmod_addmul(tail, L_poly[j * m + 0], R_poly[k * m + m - 1], mod);
-                                    }
-                                    ds[m - 1] = tail;
-                                }
+                                split_series_mullow_inplace(&H, au64, vu, th_bufA[tid], th_bufB[tid]);
                             }
                         }
-                    }
-                }
-                ulong *tmp_ptr = tree_cur;
-                tree_cur = tree_nxt;
-                tree_nxt = tmp_ptr;
-                d *= 2;
-                nodes = pairs;
-            }
-
-            /* Phase 3: Evaluate chunk polynomials at u in [u0, u0 + u_cnt) and multiply into acc_u */
-            for (slong ci = 0; ci < cur_chunks; ci++) {
-                const ulong *cpoly = tree_cur + ci * B_chunk * m;
-#ifdef _OPENMP
-                #pragma omp parallel num_threads(nthreads) if (nthreads > 1 && u_cnt > 1)
-#endif
-                {
-#ifdef _OPENMP
-                    int tid = omp_get_thread_num();
-                    #pragma omp for schedule(static)
-#else
-                    int tid = 0;
-#endif
-                    for (ulong ui = 0; ui < u_cnt; ui++) {
-                        ulong u = u0 + ui;
-                        ulong *vu = val_u + ui * m;
-                        ulong upow[65];
-                        upow[0] = 1;
-                        for (slong j = 1; j <= B_chunk; j++)
-                            upow[j] = nmod_mul(upow[j - 1], u, mod);
-
-                        for (slong t = 0; t < m; t++) {
-                            unsigned __int128 acc = (t == 0) ? upow[B_chunk] : 0;
-                            for (slong j = 0; j < B_chunk; j++)
-                                acc += (unsigned __int128)cpoly[j * m + t] * (unsigned __int128)upow[j];
-                            vu[t] = (ulong)(acc % p);
-                        }
-
-                        split_series_mullow_inplace(&H,
-                            acc_u + ui * m, vu, th_bufA[tid], th_bufB[tid]);
                     }
                 }
             }
@@ -2671,51 +3309,72 @@ static void split_extract_candidates(const split_qsys_t *sq,
 
         /* Phase 4: Evaluate exact polynomial resultant z_u(1) == 0 (for p >= 3),
          * or HGCD rational reconstruction (for p == 2). */
-        if (triangular) {
-            for (ulong ui = 0; ui < u_cnt; ui++) {
-                const ulong *zu = acc_u + ui * m;
-                ulong sum = 0;
-                for (slong t = 0; t < m; t++)
-                    sum = nmod_add(sum, zu[t], mod);
-                is_cand[u0 + ui] = (sum == 0);
+        for (int pr = 0; pr < num_proj; pr++) {
+            if (triangular) {
+                for (ulong ui = 0; ui < u_cnt; ui++) {
+                    ulong sum = 0;
+                    slong base = (slong)(ui * (ulong)m);
+                    if (u16) {
+                        const uint16_t *zu = (const uint16_t *)acc_u[pr] + base;
+                        for (slong t = 0; t < m; t++)
+                            sum = nmod_add(sum, zu[t], mod);
+                    } else {
+                        const ulong *zu = (const ulong *)acc_u[pr] + base;
+                        for (slong t = 0; t < m; t++)
+                            sum = nmod_add(sum, zu[t], mod);
+                    }
+                    is_cand[pr][u0 + ui] = (sum == 0);
+                }
+            } else {
+                for (ulong ui = 0; ui < u_cnt; ui++) {
+                    for (slong t = 0; t < m; t++)
+                        th_acc[0][t] = split_buf_get(acc_u[pr], (slong)(ui * (ulong)m) + t, u16);
+                    ords[u0 + ui] = split_series_ord_at_one(th_acc[0], m, B_deg, mod);
+                }
             }
-        } else {
-            for (ulong ui = 0; ui < u_cnt; ui++)
-                ords[u0 + ui] = split_series_ord_at_one(acc_u + ui * m, m, B_deg, mod);
         }
     }
 
-    slong cnt = 0;
-    if (triangular) {
-        for (ulong u = 0; u < p; u++) {
-            if (is_cand[u])
-                cands[cnt++] = u;
+    int inf_hit = A_at_one_zero;
+    for (int pr = 0; pr < num_proj; pr++) {
+        slong cnt = 0;
+        if (triangular) {
+            for (ulong u = 0; u < p; u++) {
+                if (is_cand[pr][u])
+                    cands[pr][cnt++] = u;
+            }
+            if (cnt == (slong)p)
+                inf_hit = 1;
+        } else {
+            slong v_min = 0;
+            for (ulong u = 0; u < p; u++)
+                if (ords[u] < v_min) v_min = ords[u];
+            for (ulong u = 0; u < p; u++)
+                if (ords[u] > v_min) cands[pr][cnt++] = u;
+            if (v_min < 0)
+                inf_hit = 1;
         }
-        *infinity_hit_out = A_at_one_zero || (cnt == (slong)p);
-    } else {
-        slong v_min = 0;
-        for (ulong u = 0; u < p; u++)
-            if (ords[u] < v_min) v_min = ords[u];
-        for (ulong u = 0; u < p; u++)
-            if (ords[u] > v_min) cands[cnt++] = u;
-        *infinity_hit_out = (v_min < 0);
+        cand_counts[pr] = cnt;
+        flint_free(tree_cur[pr]);
+        flint_free(acc_u[pr]);
+        flint_free(is_cand[pr]);
     }
-    *cand_count_out = cnt;
+    *infinity_hit_out = inf_hit;
 
     for (int t = 0; t < nthreads; t++) {
         split_branch_ws_clear(&ws[t]);
         flint_free(th_bufA[t]);
         flint_free(th_bufB[t]);
+        flint_free(th_vu[t]);
+        flint_free(th_acc[t]);
     }
     flint_free(ws);
     flint_free(wave_hat);
     flint_free(th_bufA);
     flint_free(th_bufB);
-    flint_free(tree_cur);
+    flint_free(th_vu);
+    flint_free(th_acc);
     flint_free(tree_nxt);
-    flint_free(acc_u);
-    flint_free(val_u);
-    flint_free(is_cand);
     flint_free(ords);
     flint_free(A_poly);
     split_homotopy_ctx_clear(&H);
@@ -2885,7 +3544,7 @@ static dr_mq_split_status split_solve_recursive(ulong *root, const split_qsys_t 
     if (split_space_fits_exhaustive(p, n, 65536))
         return split_solve_exhaustive(root, S);
 
-    int max_attempts = (S->m_eq > n) ? 3 : 3;
+    int max_attempts = (depth > 0 && S->m_eq > n && p >= 16) ? 2 : 3;
     int any_inf = 0;
 
     for (int attempt = 0; attempt < max_attempts; attempt++) {
@@ -2897,26 +3556,47 @@ static dr_mq_split_status split_solve_recursive(ulong *root, const split_qsys_t 
         split_qsys_transform_vars(&trans, S, A);
         split_square_slice(&sq, &trans, rng);
 
-        ulong *cands = flint_malloc((size_t)p * sizeof(ulong));
-        slong count = 0;
+        int num_proj = 1;
+        if (depth == 0 && p >= 3 && p <= 257) {
+            if (n >= 8 && p <= 64)
+                num_proj = 3;
+            else if (n >= 6)
+                num_proj = 2;
+        }
+
+        ulong *cands[3] = {NULL, NULL, NULL};
+        slong counts[3] = {0, 0, 0};
+        for (int pr = 0; pr < num_proj; pr++)
+            cands[pr] = flint_malloc((size_t)p * sizeof(ulong));
         int inf_hit = 0;
 
-        split_extract_candidates(&sq, cands, &count, &inf_hit);
+        split_extract_candidates(&sq, num_proj, cands, counts, &inf_hit);
         split_qsys_clear(&sq);
 
         if (inf_hit)
             any_inf = 1;
 
-        /* If an infinity zero was hit by the projection (count == p), retry with fresh GL_n */
-        if (attempt + 1 < max_attempts && p > 3 && count == (slong)p) {
-            flint_free(cands);
+        int saturated = 0;
+        int empty = 0;
+        for (int pr = 0; pr < num_proj; pr++) {
+            if (counts[pr] == (slong)p)
+                saturated = 1;
+            if (counts[pr] == 0)
+                empty = 1;
+        }
+
+        /* If an infinity zero was hit by a projection (count == p), retry with fresh GL_n */
+        if (attempt + 1 < max_attempts && p > 3 && saturated) {
+            for (int pr = 0; pr < num_proj; pr++)
+                flint_free(cands[pr]);
             split_qsys_clear(&trans);
             nmod_mat_clear(A);
             continue;
         }
 
-        if (count == 0) {
-            flint_free(cands);
+        if (empty) {
+            for (int pr = 0; pr < num_proj; pr++)
+                flint_free(cands[pr]);
             split_qsys_clear(&trans);
             nmod_mat_clear(A);
             /* When S->m_eq == n and A(1) != 0 (!inf_hit), V_{P^n}(F^h) avoids X_0 = 0,
@@ -2929,31 +3609,85 @@ static dr_mq_split_status split_solve_recursive(ulong *root, const split_qsys_t 
         }
 
         dr_mq_split_status found_st = DR_MQ_SPLIT_NO_ROOT;
-        ulong *sub_root = flint_malloc((size_t)(n - 1) * sizeof(ulong));
         ulong *y = flint_malloc((size_t)n * sizeof(ulong));
 
-        for (slong ic = 0; ic < count && found_st != DR_MQ_SPLIT_FOUND; ic++) {
-            ulong fix1 = cands[ic];
-            split_qsys_t sub;
-            split_qsys_restrict_last(&sub, &trans, 1, &fix1);
-            dr_mq_split_status cst = split_solve_recursive(sub_root, &sub, rng, depth + 1);
-            split_qsys_clear(&sub);
-            if (cst == DR_MQ_SPLIT_FOUND) {
-                memcpy(y, sub_root, (size_t)(n - 1) * sizeof(ulong));
-                y[n - 1] = fix1;
-                for (slong i = 0; i < n; i++) {
-                    ulong acc = 0;
-                    for (slong j = 0; j < n; j++)
-                        acc = nmod_addmul(acc, nmod_mat_entry(A, i, j), y[j], mod);
-                    root[i] = acc;
+        if (num_proj == 3 && counts[0] * counts[1] * counts[2] <= 8) {
+            ulong *sub_root = flint_malloc((size_t)(n - 3) * sizeof(ulong));
+            for (slong i0 = 0; i0 < counts[0] && found_st != DR_MQ_SPLIT_FOUND; i0++) {
+                for (slong i1 = 0; i1 < counts[1] && found_st != DR_MQ_SPLIT_FOUND; i1++) {
+                    for (slong i2 = 0; i2 < counts[2] && found_st != DR_MQ_SPLIT_FOUND; i2++) {
+                        ulong fix3[3] = { cands[2][i2], cands[1][i1], cands[0][i0] };
+                        split_qsys_t sub;
+                        split_qsys_restrict_last(&sub, &trans, 3, fix3);
+                        if (split_solve_recursive(sub_root, &sub, rng, depth + 1) == DR_MQ_SPLIT_FOUND) {
+                            memcpy(y, sub_root, (size_t)(n - 3) * sizeof(ulong));
+                            y[n - 3] = fix3[0];
+                            y[n - 2] = fix3[1];
+                            y[n - 1] = fix3[2];
+                            for (slong i = 0; i < n; i++) {
+                                ulong acc = 0;
+                                for (slong j = 0; j < n; j++)
+                                    acc = nmod_addmul(acc, nmod_mat_entry(A, i, j), y[j], mod);
+                                root[i] = acc;
+                            }
+                            if (split_verify_point(S, root))
+                                found_st = DR_MQ_SPLIT_FOUND;
+                        }
+                        split_qsys_clear(&sub);
+                    }
                 }
-                if (split_verify_point(S, root))
-                    found_st = DR_MQ_SPLIT_FOUND;
             }
+            flint_free(sub_root);
+        } else if (num_proj >= 2 && counts[0] * counts[1] <= 6) {
+            ulong *sub_root = flint_malloc((size_t)(n - 2) * sizeof(ulong));
+            for (slong i0 = 0; i0 < counts[0] && found_st != DR_MQ_SPLIT_FOUND; i0++) {
+                for (slong i1 = 0; i1 < counts[1] && found_st != DR_MQ_SPLIT_FOUND; i1++) {
+                    ulong fix2[2] = { cands[1][i1], cands[0][i0] };
+                    split_qsys_t sub;
+                    split_qsys_restrict_last(&sub, &trans, 2, fix2);
+                    if (split_solve_recursive(sub_root, &sub, rng, depth + 1) == DR_MQ_SPLIT_FOUND) {
+                        memcpy(y, sub_root, (size_t)(n - 2) * sizeof(ulong));
+                        y[n - 2] = fix2[0];
+                        y[n - 1] = fix2[1];
+                        for (slong i = 0; i < n; i++) {
+                            ulong acc = 0;
+                            for (slong j = 0; j < n; j++)
+                                acc = nmod_addmul(acc, nmod_mat_entry(A, i, j), y[j], mod);
+                            root[i] = acc;
+                        }
+                        if (split_verify_point(S, root))
+                            found_st = DR_MQ_SPLIT_FOUND;
+                    }
+                    split_qsys_clear(&sub);
+                }
+            }
+            flint_free(sub_root);
+        } else {
+            ulong *sub_root = flint_malloc((size_t)(n - 1) * sizeof(ulong));
+            for (slong ic = 0; ic < counts[0] && found_st != DR_MQ_SPLIT_FOUND; ic++) {
+                ulong fix1 = cands[0][ic];
+                split_qsys_t sub;
+                split_qsys_restrict_last(&sub, &trans, 1, &fix1);
+                dr_mq_split_status cst = split_solve_recursive(sub_root, &sub, rng, depth + 1);
+                split_qsys_clear(&sub);
+                if (cst == DR_MQ_SPLIT_FOUND) {
+                    memcpy(y, sub_root, (size_t)(n - 1) * sizeof(ulong));
+                    y[n - 1] = fix1;
+                    for (slong i = 0; i < n; i++) {
+                        ulong acc = 0;
+                        for (slong j = 0; j < n; j++)
+                            acc = nmod_addmul(acc, nmod_mat_entry(A, i, j), y[j], mod);
+                        root[i] = acc;
+                    }
+                    if (split_verify_point(S, root))
+                        found_st = DR_MQ_SPLIT_FOUND;
+                }
+            }
+            flint_free(sub_root);
         }
-        flint_free(sub_root);
         flint_free(y);
-        flint_free(cands);
+        for (int pr = 0; pr < num_proj; pr++)
+            flint_free(cands[pr]);
         split_qsys_clear(&trans);
         nmod_mat_clear(A);
 
@@ -3003,3 +3737,5 @@ dr_mq_split_status dr_mq_split_find_root(ulong *root,
     split_qsys_clear(&S);
     return st;
 }
+
+#include "mq_split_gf2n.h"
