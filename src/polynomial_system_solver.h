@@ -91,7 +91,8 @@ typedef enum {
     POLYNOMIAL_SOLVER_AUTO = 0,
     POLYNOMIAL_SOLVER_DIXON,
     POLYNOMIAL_SOLVER_QUOTIENT,
-    POLYNOMIAL_SOLVER_FLAG
+    POLYNOMIAL_SOLVER_FLAG,
+    POLYNOMIAL_SOLVER_SPLIT
 } polynomial_solver_method_t;
 void polynomial_solver_set_method(polynomial_solver_method_t method);
 /* Flag mode returns at most one verified root. Default budget is auto;

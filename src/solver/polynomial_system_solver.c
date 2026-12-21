@@ -2,6 +2,7 @@
 #include "polynomial_system_solver.h"
 #include "quotient_solver.h"
 #include "mq_flag.h"
+#include "mq_split.h"
 #include "native_cache.h"
 #include "dixon/dixon_grid.h"
 
@@ -2602,11 +2603,90 @@ static int solve_by_mq_flag(char **polys, slong count, variable_info_t *vars,
     return complete;
 }
 
+static int solve_by_mq_split(char **polys, slong count, variable_info_t *vars,
+    slong n, polynomial_solutions_t *sols)
+{
+    if (fq_nmod_ctx_degree(sols->ctx) != 1) {
+        sols->error_message = strdup("the split solver requires a machine-word prime field");
+        return 0;
+    }
+    if (n <= 0 || count != n) {
+        sols->error_message = strdup("the split solver requires a square system");
+        return 0;
+    }
+    if (n > FLINT_BITS - 8) {
+        sols->error_message = strdup("too many variables for the split solver");
+        return 0;
+    }
+    if (g_field_equation_reduction || g_field_equation_final_only) {
+        sols->error_message = strdup("the split solver requires the unreduced input equations");
+        return 0;
+    }
+
+    nmod_mpoly_ctx_t ctx;
+    nmod_mpoly_ctx_init(ctx, n, ORD_LEX, fq_nmod_ctx_prime(sols->ctx));
+    const char **names = flint_malloc(n * sizeof(*names));
+    nmod_mpoly_struct *equations = flint_malloc(n * sizeof(*equations));
+    ulong *root = flint_malloc(n * sizeof(*root));
+    for (slong i = 0; i < n; i++) {
+        names[i] = vars[i].name;
+        nmod_mpoly_init(equations + i, ctx);
+    }
+
+    slong parsed = 0;
+    while (parsed < n &&
+           nmod_mpoly_set_str_pretty(equations + parsed, polys[parsed], names, ctx) == 0)
+        parsed++;
+
+    int complete = 0;
+    if (parsed < n) {
+        char error[128];
+        flint_snprintf(error, sizeof(error), "the split solver could not parse equation %wd",
+            parsed + 1);
+        sols->error_message = strdup(error);
+    } else {
+        solver_progress("Solver: MQ low-space split homotopy (%ld equations, %ld variables, prime %lu)",
+            count, n, (unsigned long)fq_nmod_ctx_prime(sols->ctx));
+        sols->elimination_summary = strdup("MQ low-space split homotopy (search for one verified root)");
+        dr_mq_split_status status = dr_mq_split_find_root(root, equations, n, ctx);
+        switch (status) {
+        case DR_MQ_SPLIT_FOUND:
+            complete = save_flag_root(sols, root, n);
+            if (!complete)
+                sols->error_message = strdup("out of memory while storing the split solver root");
+            break;
+        case DR_MQ_SPLIT_NO_ROOT:
+            sols->has_no_solutions = 1;
+            complete = 1;
+            break;
+        case DR_MQ_SPLIT_NONISOLATED:
+            sols->error_message = strdup("the system is degenerate or positive-dimensional");
+            break;
+        case DR_MQ_SPLIT_INVALID:
+            sols->error_message = strdup("the split solver requires polynomials of total degree at most two");
+            break;
+        case DR_MQ_SPLIT_INTERNAL_ERROR:
+            sols->error_message = strdup("the split solver could not verify its computation");
+            break;
+        }
+    }
+
+    for (slong i = 0; i < n; i++)
+        nmod_mpoly_clear(equations + i, ctx);
+    flint_free(root);
+    flint_free(equations);
+    flint_free(names);
+    nmod_mpoly_ctx_clear(ctx);
+    return complete;
+}
+
 static int solve_selected(char **polys, slong count, variable_info_t *vars,
                           slong n, polynomial_solutions_t *sols)
 {
     if (solver_method == POLYNOMIAL_SOLVER_FLAG)
         return solve_by_mq_flag(polys, count, vars, n, sols);
+    if (solver_method == POLYNOMIAL_SOLVER_SPLIT)
+        return solve_by_mq_split(polys, count, vars, n, sols);
     int use_quotient = solver_method == POLYNOMIAL_SOLVER_QUOTIENT ||
         (solver_method == POLYNOMIAL_SOLVER_AUTO && count > n);
     if (solver_method != POLYNOMIAL_SOLVER_DIXON && quotient_square_mq(polys,count,vars,n,sols->ctx)) {
@@ -2701,7 +2781,7 @@ polynomial_solutions_t* solve_polynomial_system_array(char **poly_strings, slong
     variable_info_t *sorted_vars = NULL;
     slong num_vars = 0;
     
-    if (solver_method == POLYNOMIAL_SOLVER_FLAG) {
+    if (solver_method == POLYNOMIAL_SOLVER_FLAG || solver_method == POLYNOMIAL_SOLVER_SPLIT) {
         /* Equation order and first occurrence of variables define the flag. */
         sorted_vars = scan_solver_variables(poly_strings, num_polys, &num_vars, ctx, 0);
     } else if (!extract_and_sort_variables(poly_strings, num_polys, &sorted_vars, &num_vars, ctx)) {
@@ -2722,6 +2802,7 @@ polynomial_solutions_t* solve_polynomial_system_array(char **poly_strings, slong
     }
 
     if (solver_method != POLYNOMIAL_SOLVER_QUOTIENT && solver_method != POLYNOMIAL_SOLVER_FLAG &&
+        solver_method != POLYNOMIAL_SOLVER_SPLIT &&
         num_polys > 0 && num_vars > num_polys) {
         solver_trace_stdout("Underdetermined system detected: %ld variables, %ld equations\n",
                             num_vars, num_polys);
@@ -2763,7 +2844,8 @@ polynomial_solutions_t* solve_polynomial_system_array(char **poly_strings, slong
             solver_trace_stdout("FINAL STATUS: system has no solutions over the finite field\n");
         } else {
             solver_trace_stdout("FINAL STATUS: found finite solutions\n");
-            if (sols->has_no_solutions == 0 && solver_method != POLYNOMIAL_SOLVER_FLAG) {
+            if (sols->has_no_solutions == 0 && solver_method != POLYNOMIAL_SOLVER_FLAG &&
+                solver_method != POLYNOMIAL_SOLVER_SPLIT) {
                 double check_start=dr_profile_start();
                 filter_solutions_by_verification(sols, poly_strings, num_polys, sorted_vars);
                 dr_profile_end("solver.verify_solutions",check_start);

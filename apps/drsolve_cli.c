@@ -3378,11 +3378,12 @@ int drsolve_cli_main(int argc, char *argv[], const char *prog_name)
             else if (!strcmp(method, "dixon")) solver_method = POLYNOMIAL_SOLVER_DIXON;
             else if (!strcmp(method, "quotient")) solver_method = POLYNOMIAL_SOLVER_QUOTIENT;
             else if (!strcmp(method, "flag")) solver_method = POLYNOMIAL_SOLVER_FLAG;
-            else { fprintf(stderr, "Error: --solver expects auto, dixon, quotient, or flag.\n"); return 1; }
+            else if (!strcmp(method, "split")) solver_method = POLYNOMIAL_SOLVER_SPLIT;
+            else { fprintf(stderr, "Error: --solver expects auto, dixon, quotient, flag, or split.\n"); return 1; }
             solver_method_explicit = 1;
             solve_mode = 1;
         } else if (strcmp(argv[i], "--solver") == 0) {
-            fprintf(stderr, "Error: --solver requires auto, dixon, quotient, or flag.\n"); return 1;
+            fprintf(stderr, "Error: --solver requires auto, dixon, quotient, flag, or split.\n"); return 1;
         } else if (!strcmp(argv[i], "--flag-orbit-budget")) {
             if (i + 1 < argc && !strcmp(argv[i + 1], "auto")) {
                 flag_budget_auto = 1;
@@ -4314,13 +4315,14 @@ int drsolve_cli_main(int argc, char *argv[], const char *prog_name)
         fprintf(stderr, "Error: --flag-retries / --no-flag-randomize requires --solver flag.\n");
         goto cleanup_fail;
     }
-    if (solver_method == POLYNOMIAL_SOLVER_FLAG) {
+    if (solver_method == POLYNOMIAL_SOLVER_FLAG || solver_method == POLYNOMIAL_SOLVER_SPLIT) {
+        const char *sname = (solver_method == POLYNOMIAL_SOLVER_SPLIT) ? "split" : "flag";
         if (rational_mode || large_prime_mode || power != 1) {
-            fprintf(stderr, "Error: --solver flag requires a machine-word prime field.\n");
+            fprintf(stderr, "Error: --solver %s requires a machine-word prime field.\n", sname);
             goto cleanup_fail;
         }
         if (field_eq_mode || field_eq_final_only_mode) {
-            fprintf(stderr, "Error: --solver flag requires the unreduced input equations.\n");
+            fprintf(stderr, "Error: --solver %s requires the unreduced input equations.\n", sname);
             goto cleanup_fail;
         }
     }
@@ -4677,7 +4679,8 @@ random_done:
         }
     }
 
-    if (!comp_mode && !ideal_str && mq_quotient <= 0 && solver_method != POLYNOMIAL_SOLVER_FLAG &&
+    if (!comp_mode && !ideal_str && mq_quotient <= 0 &&
+        solver_method != POLYNOMIAL_SOLVER_FLAG && solver_method != POLYNOMIAL_SOLVER_SPLIT &&
         !resultant_method_explicit && !determinant_method_explicit &&
         polys_str && (solve_mode || vars_str)) {
         int poly_count = count_comma_separated_items(polys_str);

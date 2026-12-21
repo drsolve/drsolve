@@ -10,6 +10,7 @@
 #include <flint/nmod_mat.h>
 #include <flint/nmod_poly_factor.h>
 #include <flint/nmod_vec.h>
+#include <flint/thread_pool.h>
 #include <flint/thread_support.h>
 #include <stdio.h>
 #include <string.h>
@@ -17,6 +18,8 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <pthread.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #endif
 
@@ -29,6 +32,210 @@
 #endif
 
 static _Thread_local int flag_tls_serial = 0;
+
+#if DR_MQ_FLAG_HAVE_SD_FFT || (FLINT_BITS == 64)
+/* Reusable per-worker TLS scratch & 16-slot >=128 KiB aligned buffer pool:
+   intercepts every buffer above glibc's 128 KiB mmap threshold across CDQ recursion
+   and parallel orbit teams, eliminating ~1M mmap/munmap kernel zero-page faults and
+   mm->mmap_lock contention while evicting smaller buffers before >=64 MiB peak
+   allocations so peak RSS never inflates; 100% released at solver exit! */
+static _Thread_local double *flag_tls_fft_scratch = NULL;
+static _Thread_local size_t flag_tls_fft_cap = 0;
+
+static double *flag_tls_get_scratch(size_t n_doubles)
+{
+    if (n_doubles > flag_tls_fft_cap) {
+        if (flag_tls_fft_scratch)
+            flint_aligned_free(flag_tls_fft_scratch);
+        flag_tls_fft_scratch = flint_aligned_alloc(64, n_doubles * sizeof(double));
+        flag_tls_fft_cap = n_doubles;
+    }
+    return flag_tls_fft_scratch;
+}
+
+static void flag_tls_clear_worker(slong idx, void *arg)
+{
+    (void)idx;
+    (void)arg;
+    if (flag_tls_fft_scratch) {
+        flint_aligned_free(flag_tls_fft_scratch);
+        flag_tls_fft_scratch = NULL;
+        flag_tls_fft_cap = 0;
+    }
+}
+
+#define FLAG_BIG_POOL_MIN_BYTES  ((size_t)128 << 10)
+#define FLAG_BIG_POOL_PEAK_BYTES ((size_t)16 << 20)
+#define FLAG_BIG_POOL_MAX_BYTES  ((size_t)96 << 20)
+#define FLAG_BIG_POOL_SLOTS      16
+
+#ifndef _WIN32
+static pthread_mutex_t flag_big_pool_mutex = PTHREAD_MUTEX_INITIALIZER;
+static void *flag_big_pool_raw[FLAG_BIG_POOL_SLOTS];
+static size_t flag_big_pool_cap[FLAG_BIG_POOL_SLOTS];
+static size_t flag_big_pool_total = 0;
+#endif
+
+static void *flag_aligned_alloc(size_t bytes)
+{
+#ifndef _WIN32
+    if (bytes >= FLAG_BIG_POOL_MIN_BYTES) {
+        void *found = NULL;
+        void *evict[FLAG_BIG_POOL_SLOTS];
+        int nevict = 0;
+        size_t max_fit = (bytes <= ((size_t)16 << 20)) ? (4 * bytes) : (2 * bytes);
+
+        pthread_mutex_lock(&flag_big_pool_mutex);
+        int best = -1;
+        for (int s = 0; s < FLAG_BIG_POOL_SLOTS; s++) {
+            if (flag_big_pool_raw[s] &&
+                flag_big_pool_cap[s] >= bytes &&
+                flag_big_pool_cap[s] <= max_fit) {
+                if (best < 0 || flag_big_pool_cap[s] < flag_big_pool_cap[best])
+                    best = s;
+            }
+        }
+        if (best >= 0) {
+            found = flag_big_pool_raw[best];
+            flag_big_pool_total -= flag_big_pool_cap[best];
+            flag_big_pool_raw[best] = NULL;
+            flag_big_pool_cap[best] = 0;
+        } else {
+            /* Before allocating a >=64 MiB peak buffer, evict smaller cached blocks
+               so idle CDQ buffers never stack on top of peak RSS! */
+            if (bytes >= FLAG_BIG_POOL_PEAK_BYTES) {
+                for (int s = 0; s < FLAG_BIG_POOL_SLOTS; s++) {
+                    if (flag_big_pool_raw[s] && flag_big_pool_cap[s] < bytes) {
+                        evict[nevict++] = flag_big_pool_raw[s];
+                        flag_big_pool_total -= flag_big_pool_cap[s];
+                        flag_big_pool_raw[s] = NULL;
+                        flag_big_pool_cap[s] = 0;
+                    }
+                }
+            }
+            while (flag_big_pool_total > 0 &&
+                   flag_big_pool_total + bytes > FLAG_BIG_POOL_MAX_BYTES) {
+                int victim = -1;
+                for (int s = 0; s < FLAG_BIG_POOL_SLOTS; s++) {
+                    if (flag_big_pool_raw[s] &&
+                        (victim < 0 || flag_big_pool_cap[s] < flag_big_pool_cap[victim]))
+                        victim = s;
+                }
+                if (victim < 0)
+                    break;
+                evict[nevict++] = flag_big_pool_raw[victim];
+                flag_big_pool_total -= flag_big_pool_cap[victim];
+                flag_big_pool_raw[victim] = NULL;
+                flag_big_pool_cap[victim] = 0;
+            }
+        }
+        pthread_mutex_unlock(&flag_big_pool_mutex);
+
+        for (int i = 0; i < nevict; i++)
+            flint_aligned_free(evict[i]);
+        if (found)
+            return (char *)found + 64;
+    }
+#endif
+    void *raw = flint_aligned_alloc(64, bytes + 64);
+#if !defined(_WIN32) && defined(MADV_HUGEPAGE)
+    if (bytes >= ((size_t)2 << 20))
+        madvise(raw, bytes + 64, MADV_HUGEPAGE);
+#endif
+    ((size_t *)raw)[0] = bytes;
+    return (char *)raw + 64;
+}
+
+static void flag_aligned_free(void *ptr)
+{
+    if (!ptr)
+        return;
+    void *raw = (char *)ptr - 64;
+#ifndef _WIN32
+    size_t cap = ((size_t *)raw)[0];
+    if (cap >= FLAG_BIG_POOL_MIN_BYTES && cap <= FLAG_BIG_POOL_MAX_BYTES) {
+        void *evict[FLAG_BIG_POOL_SLOTS];
+        int nevict = 0;
+
+        pthread_mutex_lock(&flag_big_pool_mutex);
+        while (flag_big_pool_total > 0 &&
+               flag_big_pool_total + cap > FLAG_BIG_POOL_MAX_BYTES) {
+            int victim = -1;
+            for (int s = 0; s < FLAG_BIG_POOL_SLOTS; s++) {
+                if (flag_big_pool_raw[s] &&
+                    (victim < 0 || flag_big_pool_cap[s] < flag_big_pool_cap[victim]))
+                    victim = s;
+            }
+            if (victim < 0)
+                break;
+            evict[nevict++] = flag_big_pool_raw[victim];
+            flag_big_pool_total -= flag_big_pool_cap[victim];
+            flag_big_pool_raw[victim] = NULL;
+            flag_big_pool_cap[victim] = 0;
+        }
+
+        int empty = -1;
+        for (int s = 0; s < FLAG_BIG_POOL_SLOTS; s++) {
+            if (!flag_big_pool_raw[s]) {
+                empty = s;
+                break;
+            }
+        }
+        if (empty < 0) {
+            int smallest = 0;
+            for (int s = 1; s < FLAG_BIG_POOL_SLOTS; s++) {
+                if (flag_big_pool_cap[s] < flag_big_pool_cap[smallest])
+                    smallest = s;
+            }
+            if (cap > flag_big_pool_cap[smallest]) {
+                evict[nevict++] = flag_big_pool_raw[smallest];
+                flag_big_pool_total -= flag_big_pool_cap[smallest];
+                flag_big_pool_raw[smallest] = NULL;
+                flag_big_pool_cap[smallest] = 0;
+                empty = smallest;
+            }
+        }
+        if (empty >= 0) {
+            flag_big_pool_raw[empty] = raw;
+            flag_big_pool_cap[empty] = cap;
+            flag_big_pool_total += cap;
+            raw = NULL;
+        }
+        pthread_mutex_unlock(&flag_big_pool_mutex);
+
+        for (int i = 0; i < nevict; i++)
+            flint_aligned_free(evict[i]);
+        if (!raw)
+            return;
+    }
+#endif
+    flint_aligned_free(raw);
+}
+
+static void flag_memory_pools_clear(void)
+{
+#ifndef _WIN32
+    void *to_free[FLAG_BIG_POOL_SLOTS];
+    int nfree = 0;
+    pthread_mutex_lock(&flag_big_pool_mutex);
+    for (int s = 0; s < FLAG_BIG_POOL_SLOTS; s++) {
+        if (flag_big_pool_raw[s]) {
+            to_free[nfree++] = flag_big_pool_raw[s];
+            flag_big_pool_raw[s] = NULL;
+            flag_big_pool_cap[s] = 0;
+        }
+    }
+    flag_big_pool_total = 0;
+    pthread_mutex_unlock(&flag_big_pool_mutex);
+    for (int i = 0; i < nfree; i++)
+        flint_aligned_free(to_free[i]);
+#endif
+    slong nt = flint_get_num_threads();
+    if (nt > 1)
+        flint_parallel_do(flag_tls_clear_worker, NULL, nt, (int)nt, FLINT_PARALLEL_UNIFORM);
+    flag_tls_clear_worker(0, NULL);
+}
+#endif
 
 static slong flag_num_threads(void)
 {
@@ -146,6 +353,58 @@ static void flag_addmul_window_ui(fq_nmod_poly_t out, const fq_nmod_poly_t in,
         nmod_poly_scalar_addmul_nmod(out->coeffs + k, in->coeffs + start + k, scalar);
 }
 
+/* Subtract jd * t^shift from rem directly in O(jd->length) without allocating or
+   copying an O(shift + jd->length) shifted polynomial! */
+static void flag_poly_sub_shifted_inplace(fq_nmod_poly_t rem,
+    const fq_nmod_poly_t jd, slong shift, const fq_nmod_ctx_t ctx)
+{
+    slong jlen = jd->length;
+    while (jlen > 0 && fq_nmod_is_zero(jd->coeffs + jlen - 1, ctx))
+        jlen--;
+    if (jlen <= 0)
+        return;
+    slong need = shift + jlen;
+    if (need > rem->length) {
+        fq_nmod_poly_fit_length(rem, need, ctx);
+        for (slong k = rem->length; k < need; k++)
+            fq_nmod_zero(rem->coeffs + k, ctx);
+        _fq_nmod_poly_set_length(rem, need, ctx);
+    }
+    for (slong k = 0; k < jlen; k++)
+        fq_nmod_sub(rem->coeffs + shift + k, rem->coeffs + shift + k,
+            jd->coeffs + k, ctx);
+    _fq_nmod_poly_normalise(rem, ctx);
+}
+
+/* Concatenate disjoint lo (< t^{w_lo}) and hi * t^{w_lo} into out without shift_left! */
+static void flag_poly_concat_disjoint(fq_nmod_poly_t out,
+    const fq_nmod_poly_t lo, slong w_lo, const fq_nmod_poly_t hi,
+    const fq_nmod_ctx_t ctx)
+{
+    slong hlen = hi->length;
+    while (hlen > 0 && fq_nmod_is_zero(hi->coeffs + hlen - 1, ctx))
+        hlen--;
+    slong llen = FLINT_MIN(lo->length, w_lo);
+    if (hlen == 0) {
+        fq_nmod_poly_fit_length(out, llen, ctx);
+        for (slong k = 0; k < llen; k++)
+            fq_nmod_set(out->coeffs + k, lo->coeffs + k, ctx);
+        _fq_nmod_poly_set_length(out, llen, ctx);
+        _fq_nmod_poly_normalise(out, ctx);
+        return;
+    }
+    slong total = w_lo + hlen;
+    fq_nmod_poly_fit_length(out, total, ctx);
+    for (slong k = 0; k < llen; k++)
+        fq_nmod_set(out->coeffs + k, lo->coeffs + k, ctx);
+    for (slong k = llen; k < w_lo; k++)
+        fq_nmod_zero(out->coeffs + k, ctx);
+    for (slong k = 0; k < hlen; k++)
+        fq_nmod_set(out->coeffs + w_lo + k, hi->coeffs + k, ctx);
+    _fq_nmod_poly_set_length(out, total, ctx);
+    _fq_nmod_poly_normalise(out, ctx);
+}
+
 static void flag_add_prime_coeff(fq_nmod_poly_t out, slong pos, ulong c,
     const fq_nmod_ctx_t ctx)
 {
@@ -163,17 +422,19 @@ static void flag_add_prime_coeff(fq_nmod_poly_t out, slong pos, ulong c,
 
 /* Pack each x coefficient in a block of 2e-1 base-field words, enough
    for a product of two representatives of degree less than e. */
-static void flag_pack_series(nmod_poly_t packed, const fq_nmod_poly_t series,
-    slong stride, slong precision)
+/* Pack a slice [start, end) of series into packed[0 .. (end-start)*stride). */
+static void flag_pack_series_slice(nmod_poly_t packed, const fq_nmod_poly_t series,
+    slong stride, slong start, slong end)
 {
-    slong length = FLINT_MIN(series->length, precision);
-    if (length <= 0) {
+    slong stop = FLINT_MIN(series->length, end);
+    if (stop <= start) {
         nmod_poly_zero(packed);
         return;
     }
+    slong length = stop - start;
     nmod_poly_fit_length(packed, length * stride);
     for (slong k = 0; k < length; k++) {
-        const fq_nmod_struct *coefficient = series->coeffs + k;
+        const fq_nmod_struct *coefficient = series->coeffs + start + k;
         ulong *block = packed->coeffs + k * stride;
         if (coefficient->length)
             memcpy(block, coefficient->coeffs, coefficient->length * sizeof(*block));
@@ -182,6 +443,12 @@ static void flag_pack_series(nmod_poly_t packed, const fq_nmod_poly_t series,
     }
     _nmod_poly_set_length(packed, length * stride);
     _nmod_poly_normalise(packed);
+}
+
+static void flag_pack_series(nmod_poly_t packed, const fq_nmod_poly_t series,
+    slong stride, slong precision)
+{
+    flag_pack_series_slice(packed, series, stride, 0, precision);
 }
 
 /* Append newly solved coefficients [old_prec, new_prec) without re-packing [0, old_prec). */
@@ -437,11 +704,18 @@ typedef struct {
 static void flag_sd_fft_all_worker(slong worker, void *arg)
 {
     const flag_sd_fft_all_job *job = arg;
-    slong max_w = (job->N >= 524288) ? FLINT_MIN(job->workers, 6) : job->workers;
+    slong total = (slong)job->np * job->count;
+    slong grain_w = FLINT_MAX((slong)1, (slong)(((ulong)total * job->ztrunc) >> 14));
+    slong cap_w = (job->N >= 524288) ?
+        FLINT_MAX((slong)1, (slong)((UWORD(24) << 20) / job->N)) : job->workers;
+    slong max_w = FLINT_MIN(total, FLINT_MIN(grain_w, FLINT_MIN(job->workers, cap_w)));
+    if (job->N >= 65536 && max_w > 1) {
+        slong waves = (total + max_w - 1) / max_w;
+        max_w = (total + waves - 1) / waves;
+    }
     if (worker >= max_w)
         return;
-    slong total = (slong)job->np * job->count;
-    double *scratch = flint_aligned_alloc(64, job->N * sizeof(double));
+    double *scratch = flag_tls_get_scratch(job->N);
 
     for (slong task = worker; task < total; task += max_w) {
         ulong u = (ulong)(task / job->count);
@@ -463,7 +737,6 @@ static void flag_sd_fft_all_worker(slong worker, void *arg)
                 vec8d_store(dst + t, vec8d_reduce_to_pm1n(vec8d_load(scratch + t), vn, vninv));
         }
     }
-    flint_aligned_free(scratch);
 }
 
 /* L1-tiled pointwise matrix multiply across ALL (prime u, tile ti) pairs!
@@ -484,10 +757,17 @@ static void flag_sd_mat_tile_worker(slong worker, void *arg)
     ulong ntiles = job->ztrunc / BLK_SZ;
     ulong total_tiles = job->np * ntiles;
     slong rows = job->rows, inner = job->inner, cols = job->cols;
+    slong grain_w = FLINT_MAX((slong)1,
+        (slong)((total_tiles * (ulong)BLK_SZ * (ulong)(rows * inner * cols)) >> 16));
+    slong eff_w = FLINT_MIN(job->workers, FLINT_MIN((slong)total_tiles, grain_w));
+    if (worker >= eff_w)
+        return;
     slong na = rows * inner, nb = inner * cols, nc = rows * cols;
     ulong zt = job->ztrunc;
+    double *b_tile = (cols == 1) ?
+        flag_aligned_alloc((size_t)inner * BLK_SZ * sizeof(double)) : NULL;
 
-    for (ulong task = (ulong)worker; task < total_tiles; task += (ulong)job->workers) {
+    for (ulong task = (ulong)worker; task < total_tiles; task += (ulong)eff_w) {
         ulong u = task / ntiles;
         ulong off = (task % ntiles) * BLK_SZ;
         sd_fft_ctx_struct *Q = &job->R->ffts[u];
@@ -495,6 +775,58 @@ static void flag_sd_mat_tile_worker(slong worker, void *arg)
         const double *au = job->fa + u * (ulong)na * zt + off;
         const double *bu = job->fb + u * (ulong)nb * zt + off;
         double *cu = job->fc + u * (ulong)nc * zt + off;
+
+        if (cols == 1) {
+            for (slong k = 0; k < inner; k++)
+                memcpy(b_tile + (size_t)k * BLK_SZ, bu + (size_t)k * zt,
+                    BLK_SZ * sizeof(double));
+            slong i = 0;
+            for (; i + 4 <= rows; i += 4) {
+                const double *a0p = au + (size_t)(i + 0) * (size_t)inner * zt;
+                const double *a1p = au + (size_t)(i + 1) * (size_t)inner * zt;
+                const double *a2p = au + (size_t)(i + 2) * (size_t)inner * zt;
+                const double *a3p = au + (size_t)(i + 3) * (size_t)inner * zt;
+                double *c0 = cu + (size_t)i * zt;
+                double *c1 = c0 + zt, *c2 = c1 + zt, *c3 = c2 + zt;
+                for (ulong t = 0; t < BLK_SZ; t += 8) {
+                    vec8d s0 = vec8d_zero(), s1 = vec8d_zero(), s2 = vec8d_zero(), s3 = vec8d_zero();
+                    for (slong k = 0; k < inner; k++) {
+                        vec8d vb = vec8d_load(b_tile + (size_t)k * BLK_SZ + t);
+                        size_t koff = (size_t)k * zt + t;
+                        s0 = vec8d_add(s0, vec8d_mulmod(vec8d_load(a0p + koff), vb, vn, vninv));
+                        s1 = vec8d_add(s1, vec8d_mulmod(vec8d_load(a1p + koff), vb, vn, vninv));
+                        s2 = vec8d_add(s2, vec8d_mulmod(vec8d_load(a2p + koff), vb, vn, vninv));
+                        s3 = vec8d_add(s3, vec8d_mulmod(vec8d_load(a3p + koff), vb, vn, vninv));
+                        if ((k & 3) == 3) {
+                            s0 = vec8d_reduce_to_pm1n(s0, vn, vninv);
+                            s1 = vec8d_reduce_to_pm1n(s1, vn, vninv);
+                            s2 = vec8d_reduce_to_pm1n(s2, vn, vninv);
+                            s3 = vec8d_reduce_to_pm1n(s3, vn, vninv);
+                        }
+                    }
+                    vec8d_store(c0 + t, vec8d_reduce_to_pm1n(s0, vn, vninv));
+                    vec8d_store(c1 + t, vec8d_reduce_to_pm1n(s1, vn, vninv));
+                    vec8d_store(c2 + t, vec8d_reduce_to_pm1n(s2, vn, vninv));
+                    vec8d_store(c3 + t, vec8d_reduce_to_pm1n(s3, vn, vninv));
+                }
+            }
+            for (; i < rows; i++) {
+                const double *aip = au + (size_t)i * (size_t)inner * zt;
+                double *ci = cu + (size_t)i * zt;
+                for (ulong t = 0; t < BLK_SZ; t += 8) {
+                    vec8d acc = vec8d_zero();
+                    for (slong k = 0; k < inner; k++) {
+                        vec8d va = vec8d_load(aip + (size_t)k * zt + t);
+                        vec8d vb = vec8d_load(b_tile + (size_t)k * BLK_SZ + t);
+                        acc = vec8d_add(acc, vec8d_mulmod(va, vb, vn, vninv));
+                        if ((k & 3) == 3)
+                            acc = vec8d_reduce_to_pm1n(acc, vn, vninv);
+                    }
+                    vec8d_store(ci + t, vec8d_reduce_to_pm1n(acc, vn, vninv));
+                }
+            }
+            continue;
+        }
 
         for (slong i = 0; i < rows; i++) {
             const double *ai = au + i * inner * zt;
@@ -541,6 +873,8 @@ static void flag_sd_mat_tile_worker(slong worker, void *arg)
             }
         }
     }
+    if (b_tile)
+        flag_aligned_free(b_tile);
 }
 
 /* Batch inverse FFT across ALL (prime u, cell) pairs in ONE parallel launch,
@@ -557,11 +891,18 @@ typedef struct {
 static void flag_sd_ifft_all_worker(slong worker, void *arg)
 {
     const flag_sd_ifft_all_job *job = arg;
-    slong max_w = (job->N >= 524288) ? FLINT_MIN(job->workers, 6) : job->workers;
+    slong total = (slong)job->np * job->nc;
+    slong grain_w = FLINT_MAX((slong)1, (slong)(((ulong)total * job->ztrunc) >> 14));
+    slong cap_w = (job->N >= 524288) ?
+        FLINT_MAX((slong)1, (slong)((UWORD(24) << 20) / job->N)) : job->workers;
+    slong max_w = FLINT_MIN(total, FLINT_MIN(grain_w, FLINT_MIN(job->workers, cap_w)));
+    if (job->N >= 65536 && max_w > 1) {
+        slong waves = (total + max_w - 1) / max_w;
+        max_w = (total + waves - 1) / waves;
+    }
     if (worker >= max_w)
         return;
-    slong total = (slong)job->np * job->nc;
-    double *scratch = flint_aligned_alloc(64, job->N * sizeof(double));
+    double *scratch = flag_tls_get_scratch(job->N);
 
     for (slong task = worker; task < total; task += max_w) {
         ulong u = (ulong)(task / job->nc);
@@ -572,7 +913,6 @@ static void flag_sd_ifft_all_worker(slong worker, void *arg)
         for (slong t = 0; t < job->out_w; t++)
             dst[t] = flag_sd_extract_ui(scratch[job->nlo + t], Q);
     }
-    flint_aligned_free(scratch);
 }
 
 typedef struct {
@@ -668,7 +1008,8 @@ static void flag_sd_ifft_and_unpack(fq_nmod_poly_struct *out, mpn_ctx_struct *R,
     slong chunk_k = FLINT_MAX(8, (nc * nblocks + 4 * max_t - 1) / (4 * max_t));
     slong chunks_per_cell = (nblocks + chunk_k - 1) / chunk_k;
     slong total_chunks = nc * chunks_per_cell;
-    slong wu = (out_w >= 1024) ? FLINT_MIN(total_chunks, max_t) : 1;
+    slong grain_u = FLINT_MAX((slong)1, (nc * out_w) >> 13);
+    slong wu = (nc * out_w >= 8192) ? FLINT_MIN(total_chunks, FLINT_MIN(grain_u, max_t)) : 1;
     flag_sd_unpack_job ju = {
         out, (const ulong *)fc, crt, ctx, nc, out_w, nblocks, stride,
         chunk_k, chunks_per_cell, wu, np, ztrunc
@@ -700,7 +1041,7 @@ static void flag_sd_cached_mat_init(flag_sd_cached_mat_t *M)
 static void flag_sd_cached_mat_clear(flag_sd_cached_mat_t *M)
 {
     if (M->fa)
-        flint_aligned_free(M->fa);
+        flag_aligned_free(M->fa);
     M->fa = NULL;
     M->active = 0;
 }
@@ -713,7 +1054,7 @@ static void flag_sd_cached_mat_prepare(flag_sd_cached_mat_t *M,
     slong max_a = 0;
     for (slong i = 0; i < rows * inner; i++)
         max_a = FLINT_MAX(max_a, FLINT_MIN(ap[i].length, max_acap));
-    if (max_a < 256 || inner < 2)
+    if (max_a < 256 || (inner < 2 && max_a < 1024))
         return;
 
     mpn_ctx_struct *R = get_default_mpn_ctx();
@@ -752,7 +1093,7 @@ static void flag_sd_cached_mat_prepare(flag_sd_cached_mat_t *M,
         sd_fft_ctx_fit_depth(&R->ffts[u], L);
 
     slong na = rows * inner;
-    M->fa = flint_aligned_alloc(64, np * (ulong)na * ztrunc * sizeof(double));
+    M->fa = flag_aligned_alloc(np * (ulong)na * ztrunc * sizeof(double));
     slong wa = (N >= 1024) ? FLINT_MIN((slong)np * na, flag_num_threads()) : 1;
     flag_sd_fft_all_job ja = {R, ap, M->fa, na, max_a, wa, np, L, N, atrunc, ztrunc, p, 0};
     flag_parallel_run(flag_sd_fft_all_worker, &ja, wa);
@@ -774,15 +1115,13 @@ typedef struct {
 
 static void flag_sd_cached_x0_init(flag_sd_cached_x0_t *X)
 {
-    X->fx = NULL;
-    X->c_tab = NULL;
-    X->active = 0;
+    memset(X, 0, sizeof(*X));
 }
 
 static void flag_sd_cached_x0_clear(flag_sd_cached_x0_t *X)
 {
     if (X->fx)
-        flint_aligned_free(X->fx);
+        flag_aligned_free(X->fx);
     if (X->c_tab)
         flint_free(X->c_tab);
     X->fx = NULL;
@@ -810,28 +1149,43 @@ static void flag_sd_quad_tile_worker(slong worker, void *arg)
     ulong total_tiles = job->np * ntiles;
     slong m = job->m, count = job->count;
     slong num_pairs = m * (m + 1) / 2;
+    slong grain_w = FLINT_MAX((slong)1,
+        (slong)((total_tiles * (ulong)BLK_SZ * (ulong)(num_pairs * count)) >> 16));
+    slong eff_w = FLINT_MIN(job->workers, FLINT_MIN((slong)total_tiles, grain_w));
+    if (worker >= eff_w)
+        return;
     ulong zt = job->ztrunc;
     double p_ab[BLK_SZ] __attribute__((aligned(64)));
+    size_t n_buf = (size_t)(count + m + (job->fdelta ? m : 0));
+    double *tile_buf = flag_aligned_alloc(n_buf * BLK_SZ * sizeof(double));
+    double *acc_tile = tile_buf;
+    double *x_tile = acc_tile + (size_t)count * BLK_SZ;
+    double *y_tile = job->fdelta ? (x_tile + (size_t)m * BLK_SZ) : x_tile;
 
-    for (ulong task = (ulong)worker; task < total_tiles; task += (ulong)job->workers) {
+    for (ulong task = (ulong)worker; task < total_tiles; task += (ulong)eff_w) {
         ulong u = task / ntiles;
         ulong off = (task % ntiles) * BLK_SZ;
         sd_fft_ctx_struct *Q = &job->R->ffts[u];
         vec8d vn = vec8d_set_d(Q->p), vninv = vec8d_set_d(Q->pinv);
         const double *fxu = job->fx + u * (ulong)m * zt + off;
-        const double *fysu = (job->fdelta ? job->fdelta : job->fx) + u * (ulong)m * zt + off;
         double *fru = job->fr + u * (ulong)count * zt + off;
         const double *cu = job->c_tab + u * (ulong)(num_pairs * count);
 
-        for (slong i = 0; i < count; i++)
-            memset(fru + i * zt, 0, BLK_SZ * sizeof(double));
+        for (slong b = 0; b < m; b++)
+            memcpy(x_tile + (size_t)b * BLK_SZ, fxu + (size_t)b * zt, BLK_SZ * sizeof(double));
+        if (job->fdelta) {
+            const double *fysu = job->fdelta + u * (ulong)m * zt + off;
+            for (slong b = 0; b < m; b++)
+                memcpy(y_tile + (size_t)b * BLK_SZ, fysu + (size_t)b * zt, BLK_SZ * sizeof(double));
+        }
+        memset(acc_tile, 0, (size_t)count * BLK_SZ * sizeof(double));
 
         slong pair = 0;
         for (slong b = 0; b < m; b++) {
-            const double *xb = fxu + b * zt;
-            const double *yb = fysu + b * zt;
+            const double *xb = x_tile + (size_t)b * BLK_SZ;
+            const double *yb = y_tile + (size_t)b * BLK_SZ;
             for (slong a = 0; a <= b; a++, pair++) {
-                const double *xa = fxu + a * zt;
+                const double *xa = x_tile + (size_t)a * BLK_SZ;
                 if (!job->fdelta) {
                     for (ulong t = 0; t < BLK_SZ; t += 8)
                         vec8d_store(p_ab + t, vec8d_mulmod(vec8d_load(xa + t), vec8d_load(yb + t), vn, vninv));
@@ -841,7 +1195,7 @@ static void flag_sd_quad_tile_worker(slong worker, void *arg)
                         vec8d_store(p_ab + t, vec8d_reduce_to_pm1n(vec8d_add(prod, prod), vn, vninv));
                     }
                 } else {
-                    const double *ya = fysu + a * zt;
+                    const double *ya = y_tile + (size_t)a * BLK_SZ;
                     for (ulong t = 0; t < BLK_SZ; t += 8) {
                         vec8d p1 = vec8d_mulmod(vec8d_load(xa + t), vec8d_load(yb + t), vn, vninv);
                         vec8d p2 = vec8d_mulmod(vec8d_load(xb + t), vec8d_load(ya + t), vn, vninv);
@@ -850,7 +1204,7 @@ static void flag_sd_quad_tile_worker(slong worker, void *arg)
                 }
 
                 const double *crow = cu + pair * count;
-                /* Accumulate across equations in groups of 4 in registers! */
+                /* Accumulate across equations in groups of 4 in L1-resident acc_tile! */
                 slong i = 0;
                 int do_red = ((pair & 3) == 3) || (pair + 1 == num_pairs);
                 for (; i + 4 <= count; i += 4) {
@@ -859,7 +1213,8 @@ static void flag_sd_quad_tile_worker(slong worker, void *arg)
                         continue;
                     vec8d vc0 = vec8d_set_d(c0), vc1 = vec8d_set_d(c1);
                     vec8d vc2 = vec8d_set_d(c2), vc3 = vec8d_set_d(c3);
-                    double *r0 = fru + i * zt, *r1 = r0 + zt, *r2 = r1 + zt, *r3 = r2 + zt;
+                    double *r0 = acc_tile + (size_t)i * BLK_SZ;
+                    double *r1 = r0 + BLK_SZ, *r2 = r1 + BLK_SZ, *r3 = r2 + BLK_SZ;
                     for (ulong t = 0; t < BLK_SZ; t += 8) {
                         vec8d vp = vec8d_load(p_ab + t);
                         vec8d a0 = vec8d_load(r0 + t), a1 = vec8d_load(r1 + t);
@@ -882,7 +1237,7 @@ static void flag_sd_quad_tile_worker(slong worker, void *arg)
                 }
                 for (; i < count; i++) {
                     double cd = crow[i];
-                    double *ri = fru + i * zt;
+                    double *ri = acc_tile + (size_t)i * BLK_SZ;
                     if (cd == 0.0) {
                         if (do_red)
                             for (ulong t = 0; t < BLK_SZ; t += 8)
@@ -900,7 +1255,11 @@ static void flag_sd_quad_tile_worker(slong worker, void *arg)
                 }
             }
         }
+
+        for (slong i = 0; i < count; i++)
+            memcpy(fru + (size_t)i * zt, acc_tile + (size_t)i * BLK_SZ, BLK_SZ * sizeof(double));
     }
+    flag_aligned_free(tile_buf);
 }
 
 #endif /* DR_MQ_FLAG_HAVE_SD_FFT */
@@ -976,7 +1335,7 @@ static void flag_mat_mul_prepacked(fq_nmod_poly_struct *out,
         fmpz_clear(max_abs);
 
         if (np >= 1) {
-            ulong need_N = (ulong)FLINT_MAX(nhi, plen - nlo);
+            ulong need_N = (ulong)FLINT_MAX(FLINT_MIN(nhi, plen), plen - nlo);
             ulong L = n_clog2(need_N);
             if (L < LG_BLK_SZ)
                 L = LG_BLK_SZ;
@@ -992,8 +1351,8 @@ static void flag_mat_mul_prepacked(fq_nmod_poly_struct *out,
                 sd_fft_ctx_fit_depth(&R->ffts[u], L);
 
             slong na = rows * inner, nb = inner * cols, nc = rows * cols;
-            double *fa = flint_aligned_alloc(64, np * (ulong)na * ztrunc * sizeof(double));
-            double *fb = flint_aligned_alloc(64, np * (ulong)nb * ztrunc * sizeof(double));
+            double *fa = flag_aligned_alloc(np * (ulong)na * ztrunc * sizeof(double));
+            double *fb = flag_aligned_alloc(np * (ulong)nb * ztrunc * sizeof(double));
             slong max_t = flag_num_threads();
 
             slong wa = (N >= 1024) ? FLINT_MIN((slong)np * na, max_t) : 1;
@@ -1004,17 +1363,17 @@ static void flag_mat_mul_prepacked(fq_nmod_poly_struct *out,
             flag_sd_fft_all_job jb = {R, bp, fb, nb, max_b, wb, np, L, N, btrunc, ztrunc, p, 1};
             flag_parallel_run(flag_sd_fft_all_worker, &jb, wb);
 
-            double *fc = flint_aligned_alloc(64, np * (ulong)nc * ztrunc * sizeof(double));
+            double *fc = flag_aligned_alloc(np * (ulong)nc * ztrunc * sizeof(double));
             slong wt = FLINT_MIN((slong)(np * (ztrunc / BLK_SZ)), max_t);
             flag_sd_mat_tile_job jt = {R, fa, fb, fc, rows, inner, cols, wt, np, ztrunc};
             flag_parallel_run(flag_sd_mat_tile_worker, &jt, wt);
 
-            flint_aligned_free(fb);
-            flint_aligned_free(fa);
+            flag_aligned_free(fb);
+            flag_aligned_free(fa);
 
             flag_sd_ifft_and_unpack(out, R, fc, &crt, nc, nlo, out_w, width, stride,
                 np, L, N, ztrunc, ctx);
-            flint_aligned_free(fc);
+            flag_aligned_free(fc);
             return;
         }
     }
@@ -1026,87 +1385,11 @@ static void flag_mat_mul_prepacked(fq_nmod_poly_struct *out,
     flag_parallel_run(flag_packed_mat_cells, &job, workers);
 }
 
-#if DR_MQ_FLAG_HAVE_SD_FFT
-static void flag_sd_cached_mat_mul_vec(fq_nmod_poly_struct *out,
-    const flag_sd_cached_mat_t *M, const nmod_poly_struct *ap_fallback,
-    const nmod_poly_struct *bp, slong start, slong end, const fq_nmod_ctx_t ctx)
+static void flag_add_jac_linear_terms(fq_nmod_poly_struct *out,
+    const ulong *coefficients, slong n, slong m,
+    const fq_nmod_poly_struct *delta_fq, slong level,
+    slong start, slong end, const fq_nmod_ctx_t ctx)
 {
-    slong stride = 2 * fq_nmod_ctx_degree(ctx) - 1;
-    slong nlo = start * stride, nhi = end * stride, width = end - start;
-    slong max_b = 0;
-    for (slong k = 0; k < M->inner; k++)
-        max_b = FLINT_MAX(max_b, FLINT_MIN(bp[k].length, nhi));
-    if (!M->active || (ulong)(M->max_a + max_b - 1) > M->ztrunc) {
-        flag_mat_mul_prepacked(out, ap_fallback, bp, M->rows, M->inner, 1, start, end, ctx);
-        return;
-    }
-    slong plen = M->max_a + max_b - 1;
-    if (max_b == 0 || nlo >= plen) {
-        for (slong i = 0; i < M->rows; i++)
-            fq_nmod_poly_zero(out + i, ctx);
-        return;
-    }
-    ulong btrunc = n_round_up((ulong)max_b, BLK_SZ);
-    slong out_w = FLINT_MIN(nhi, plen) - nlo;
-    slong max_t = flag_num_threads();
-
-    double *fb = flint_aligned_alloc(64, M->np * (ulong)M->inner * M->ztrunc * sizeof(double));
-    slong wb = (M->N >= 1024) ? FLINT_MIN((slong)M->np * M->inner, max_t) : 1;
-    flag_sd_fft_all_job jb = {M->R, bp, fb, M->inner, max_b, wb, M->np, M->L, M->N, btrunc, M->ztrunc, M->p, 1};
-    flag_parallel_run(flag_sd_fft_all_worker, &jb, wb);
-
-    double *fc = flint_aligned_alloc(64, M->np * (ulong)M->rows * M->ztrunc * sizeof(double));
-
-    slong wt = FLINT_MIN((slong)(M->np * (M->ztrunc / BLK_SZ)), max_t);
-    flag_sd_mat_tile_job jt = {M->R, M->fa, fb, fc, M->rows, M->inner, 1, wt, M->np, M->ztrunc};
-    flag_parallel_run(flag_sd_mat_tile_worker, &jt, wt);
-    flint_aligned_free(fb);
-
-    flag_sd_ifft_and_unpack(out, M->R, fc, &M->crt, M->rows, nlo, out_w, width, stride,
-        M->np, M->L, M->N, M->ztrunc, ctx);
-    flint_aligned_free(fc);
-}
-
-/* Multiply J(x0) * delta in window [start, end) using cached forward FFT of x0! */
-static void flag_sd_directional_deriv(fq_nmod_poly_struct *out,
-    const flag_sd_cached_x0_t *X, const ulong *coefficients, slong n,
-    const fq_nmod_poly_struct *delta_fq, const nmod_poly_struct *delta_p,
-    slong level, slong start, slong end, const fq_nmod_ctx_t ctx)
-{
-    slong m = X->m;
-    slong stride = 2 * fq_nmod_ctx_degree(ctx) - 1;
-    slong nlo = start * stride, nhi = end * stride, width = end - start;
-    slong max_d = 0;
-    for (slong k = 0; k < m; k++)
-        max_d = FLINT_MAX(max_d, FLINT_MIN(delta_p[k].length, nhi));
-    slong plen = X->max_x + max_d - 1;
-
-    if (max_d == 0 || nlo >= plen) {
-        for (slong i = 0; i < m; i++)
-            fq_nmod_poly_zero(out + i, ctx);
-    } else {
-        ulong dtrunc = n_round_up((ulong)max_d, BLK_SZ);
-        slong out_w = FLINT_MIN(nhi, plen) - nlo;
-        slong max_t = flag_num_threads();
-
-        double *fdelta = flint_aligned_alloc(64, X->np * (ulong)m * X->ztrunc * sizeof(double));
-        slong wd = (X->N >= 1024) ? FLINT_MIN((slong)X->np * m, max_t) : 1;
-        flag_sd_fft_all_job jd = {X->R, delta_p, fdelta, m, max_d, wd, X->np, X->L, X->N, dtrunc, X->ztrunc, X->p, 0};
-        flag_parallel_run(flag_sd_fft_all_worker, &jd, wd);
-
-        double *fr = flint_aligned_alloc(64, X->np * (ulong)m * X->ztrunc * sizeof(double));
-        slong wt = FLINT_MIN((slong)(X->np * (X->ztrunc / BLK_SZ)), max_t);
-        flag_sd_quad_tile_job jt = {X->R, X->fx, fdelta, fr, X->c_tab, m, m, wt, X->np, X->ztrunc};
-        flag_parallel_run(flag_sd_quad_tile_worker, &jt, wt);
-        flint_aligned_free(fdelta);
-
-        flag_sd_ifft_and_unpack(out, X->R, fr, &X->crt, m, nlo, out_w, width, stride,
-            X->np, X->L, X->N, X->ztrunc, ctx);
-        flint_aligned_free(fr);
-    }
-
-    /* Add linear Jacobian part: sum_{b=1}^m (c_{i,0,b} + c_{i,b,level} * t) * delta_b(t)
-       in window [start, end)! */
     fq_nmod_poly_t tmp;
     fq_nmod_poly_init(tmp, ctx);
     for (slong i = 0; i < m; i++) {
@@ -1130,6 +1413,92 @@ static void flag_sd_directional_deriv(fq_nmod_poly_struct *out,
         _fq_nmod_poly_normalise(out + i, ctx);
     }
     fq_nmod_poly_clear(tmp, ctx);
+}
+
+#if DR_MQ_FLAG_HAVE_SD_FFT
+static void flag_sd_cached_mat_mul_vec(fq_nmod_poly_struct *out,
+    const flag_sd_cached_mat_t *M, const nmod_poly_struct *ap_fallback,
+    const nmod_poly_struct *bp, slong start, slong end, const fq_nmod_ctx_t ctx)
+{
+    slong stride = 2 * fq_nmod_ctx_degree(ctx) - 1;
+    slong nlo = start * stride, nhi = end * stride, width = end - start;
+    slong max_b = 0;
+    for (slong k = 0; k < M->inner; k++)
+        max_b = FLINT_MAX(max_b, FLINT_MIN(bp[k].length, nhi));
+    slong plen = M->max_a + max_b - 1;
+    ulong need_N = (max_b > 0 && nlo < plen) ?
+        (ulong)FLINT_MAX(FLINT_MIN(nhi, plen), plen - nlo) : 0;
+    if (!M->active || need_N > M->N ||
+        (max_b > 0 && nlo < plen && (ulong)FLINT_MIN((slong)M->N, plen) > M->ztrunc)) {
+        flag_mat_mul_prepacked(out, ap_fallback, bp, M->rows, M->inner, 1, start, end, ctx);
+        return;
+    }
+    if (max_b == 0 || nlo >= plen) {
+        for (slong i = 0; i < M->rows; i++)
+            fq_nmod_poly_zero(out + i, ctx);
+        return;
+    }
+    ulong btrunc = n_round_up((ulong)max_b, BLK_SZ);
+    slong out_w = FLINT_MIN(nhi, plen) - nlo;
+    slong max_t = flag_num_threads();
+
+    double *fb = flag_aligned_alloc(M->np * (ulong)M->inner * M->ztrunc * sizeof(double));
+    slong wb = (M->N >= 1024) ? FLINT_MIN((slong)M->np * M->inner, max_t) : 1;
+    flag_sd_fft_all_job jb = {M->R, bp, fb, M->inner, max_b, wb, M->np, M->L, M->N, btrunc, M->ztrunc, M->p, 1};
+    flag_parallel_run(flag_sd_fft_all_worker, &jb, wb);
+
+    double *fc = (M->rows <= M->inner) ? fb :
+        flag_aligned_alloc(M->np * (ulong)M->rows * M->ztrunc * sizeof(double));
+
+    slong wt = FLINT_MIN((slong)(M->np * (M->ztrunc / BLK_SZ)), max_t);
+    flag_sd_mat_tile_job jt = {M->R, M->fa, fb, fc, M->rows, M->inner, 1, wt, M->np, M->ztrunc};
+    flag_parallel_run(flag_sd_mat_tile_worker, &jt, wt);
+    if (fc != fb)
+        flag_aligned_free(fb);
+
+    flag_sd_ifft_and_unpack(out, M->R, fc, &M->crt, M->rows, nlo, out_w, width, stride,
+        M->np, M->L, M->N, M->ztrunc, ctx);
+    flag_aligned_free(fc);
+}
+
+/* Multiply J(x0) * delta in window [start, end) using cached forward FFT of x0! */
+static void flag_sd_directional_deriv(fq_nmod_poly_struct *out,
+    const flag_sd_cached_x0_t *X, const ulong *coefficients, slong n,
+    const fq_nmod_poly_struct *delta_fq, const nmod_poly_struct *delta_p,
+    slong level, slong start, slong end, const fq_nmod_ctx_t ctx)
+{
+    slong m = level - 1;
+    slong stride = 2 * fq_nmod_ctx_degree(ctx) - 1;
+    slong nlo = start * stride, nhi = end * stride, width = end - start;
+    slong max_d = 0;
+    for (slong k = 0; k < m; k++)
+        max_d = FLINT_MAX(max_d, FLINT_MIN(delta_p[k].length, nhi));
+    slong plen = X->max_x + max_d - 1;
+
+    if (max_d == 0 || nlo >= plen) {
+        for (slong i = 0; i < m; i++)
+            fq_nmod_poly_zero(out + i, ctx);
+    } else {
+        ulong dtrunc = n_round_up((ulong)max_d, BLK_SZ);
+        slong out_w = FLINT_MIN(nhi, plen) - nlo;
+        slong max_t = flag_num_threads();
+
+        double *fdelta = flag_aligned_alloc(X->np * (ulong)m * X->ztrunc * sizeof(double));
+        slong wd = (X->N >= 1024) ? FLINT_MIN((slong)X->np * m, max_t) : 1;
+        flag_sd_fft_all_job jd = {X->R, delta_p, fdelta, m, max_d, wd, X->np, X->L, X->N, dtrunc, X->ztrunc, X->p, 0};
+        flag_parallel_run(flag_sd_fft_all_worker, &jd, wd);
+
+        /* Overwrite fdelta in-place (eliminates 72 MiB fr allocation)! */
+        slong wt = FLINT_MIN((slong)(X->np * (X->ztrunc / BLK_SZ)), max_t);
+        flag_sd_quad_tile_job jt = {X->R, X->fx, fdelta, fdelta, X->c_tab, m, m, wt, X->np, X->ztrunc};
+        flag_parallel_run(flag_sd_quad_tile_worker, &jt, wt);
+
+        flag_sd_ifft_and_unpack(out, X->R, fdelta, &X->crt, m, nlo, out_w, width, stride,
+            X->np, X->L, X->N, X->ztrunc, ctx);
+        flag_aligned_free(fdelta);
+    }
+
+    flag_add_jac_linear_terms(out, coefficients, n, m, delta_fq, level, start, end, ctx);
 }
 #endif
 
@@ -1179,8 +1548,8 @@ static void flag_sd_branch_stream_worker(slong worker, void *arg)
     double *fc_w = job->fc_workers[worker];
     memset(fc_w, 0, np * zt * sizeof(double));
 
-    double *sa = flint_aligned_alloc(64, job->N * sizeof(double));
-    double *sb = flint_aligned_alloc(64, job->N * sizeof(double));
+    double *sa = flag_aligned_alloc(job->N * sizeof(double));
+    double *sb = flag_aligned_alloc(job->N * sizeof(double));
     fq_nmod_poly_t lin;
     nmod_poly_t lp_b;
     fq_nmod_poly_init(lin, job->ctx);
@@ -1224,10 +1593,47 @@ static void flag_sd_branch_stream_worker(slong worker, void *arg)
 
     nmod_poly_clear(lp_b);
     fq_nmod_poly_clear(lin, job->ctx);
-    flint_aligned_free(sb);
-    flint_aligned_free(sa);
+    flag_aligned_free(sb);
+    flag_aligned_free(sa);
 }
 #endif
+
+static void flag_add_single_linear_terms(fq_nmod_poly_t out, const ulong *coef,
+    slong n, slong m, const fq_nmod_poly_struct *x, slong level,
+    slong start, slong end, const fq_nmod_ctx_t ctx)
+{
+    fq_nmod_poly_t tmp;
+    fq_nmod_poly_init(tmp, ctx);
+    ulong c00 = coef[0];
+    if (c00 && start <= 0 && 0 < end)
+        flag_add_prime_coeff(out, 0 - start, c00, ctx);
+    ulong c0t = coef[(level * (level + 1) / 2 + 0) * n];
+    if (c0t && start <= 1 && 1 < end)
+        flag_add_prime_coeff(out, 1 - start, c0t, ctx);
+    ulong ctt = coef[(level * (level + 1) / 2 + level) * n];
+    if (ctt && start <= 2 && 2 < end)
+        flag_add_prime_coeff(out, 2 - start, ctt, ctx);
+
+    for (slong b = 1; b <= m; b++) {
+        ulong c0b = coef[(b * (b + 1) / 2 + 0) * n];
+        if (c0b)
+            flag_addmul_window_ui(out, x + b, c0b, start, end, ctx);
+        ulong cbt = coef[(level * (level + 1) / 2 + b) * n];
+        if (cbt && end > 1) {
+            if (start == 0) {
+                fq_nmod_poly_zero(tmp, ctx);
+                flag_addmul_window_ui(tmp, x + b, cbt, 0, end - 1, ctx);
+                _fq_nmod_poly_normalise(tmp, ctx);
+                fq_nmod_poly_shift_left(tmp, tmp, 1, ctx);
+                fq_nmod_poly_add(out, out, tmp, ctx);
+            } else {
+                flag_addmul_window_ui(out, x + b, cbt, start - 1, end - 1, ctx);
+            }
+        }
+    }
+    _fq_nmod_poly_normalise(out, ctx);
+    fq_nmod_poly_clear(tmp, ctx);
+}
 
 /* Factored O(m) bilinear evaluation for a single equation (`branch`):
    streams (x_b, L_b) in frequency domain without allocating m-wide fa/fb/lp arrays! */
@@ -1261,7 +1667,7 @@ static void flag_evaluate_single(fq_nmod_poly_t out, const ulong *coefficients,
             fmpz_clear(max_abs);
 
             if (np >= 1) {
-                ulong need_N = (ulong)FLINT_MAX(nhi, plen - nlo);
+                ulong need_N = (ulong)FLINT_MAX(FLINT_MIN(nhi, plen), plen - nlo);
                 ulong L = n_clog2(need_N);
                 if (L < LG_BLK_SZ)
                     L = LG_BLK_SZ;
@@ -1278,7 +1684,7 @@ static void flag_evaluate_single(fq_nmod_poly_t out, const ulong *coefficients,
 
                 double **fc_w = flint_malloc(wt * sizeof(*fc_w));
                 for (slong w = 0; w < wt; w++)
-                    fc_w[w] = flint_aligned_alloc(64, np * ztrunc * sizeof(double));
+                    fc_w[w] = flag_aligned_alloc(np * ztrunc * sizeof(double));
 
                 flag_sd_branch_stream_job bjob = {
                     R, coef, x, packed_x, ctx, fc_w,
@@ -1302,11 +1708,11 @@ static void flag_evaluate_single(fq_nmod_poly_t out, const ulong *coefficients,
                     }
                 }
                 for (slong w = 1; w < wt; w++)
-                    flint_aligned_free(fc_w[w]);
+                    flag_aligned_free(fc_w[w]);
 
                 flag_sd_ifft_and_unpack(out, R, fc_w[0], &crt, 1, nlo, out_w,
                     width, stride, np, L, N, ztrunc, ctx);
-                flint_aligned_free(fc_w[0]);
+                flag_aligned_free(fc_w[0]);
                 flint_free(fc_w);
                 used_sd = 1;
             }
@@ -1329,38 +1735,200 @@ static void flag_evaluate_single(fq_nmod_poly_t out, const ulong *coefficients,
         fq_nmod_poly_zero(out, ctx);
     }
 
-    fq_nmod_poly_t tmp;
-    fq_nmod_poly_init(tmp, ctx);
-    ulong c00 = coef[0];
-    if (c00 && start <= 0 && 0 < end)
-        flag_add_prime_coeff(out, 0 - start, c00, ctx);
-    ulong c0t = coef[(level * (level + 1) / 2 + 0) * n];
-    if (c0t && start <= 1 && 1 < end)
-        flag_add_prime_coeff(out, 1 - start, c0t, ctx);
-    ulong ctt = coef[(level * (level + 1) / 2 + level) * n];
-    if (ctt && start <= 2 && 2 < end)
-        flag_add_prime_coeff(out, 2 - start, ctt, ctx);
+    flag_add_single_linear_terms(out, coef, n, m, x, level, start, end, ctx);
+}
 
-    for (slong b = 1; b <= m; b++) {
-        ulong c0b = coef[(b * (b + 1) / 2 + 0) * n];
-        if (c0b)
-            flag_addmul_window_ui(out, x + b, c0b, start, end, ctx);
-        ulong cbt = coef[(level * (level + 1) / 2 + b) * n];
-        if (cbt && end > 1) {
-            if (start == 0) {
-                fq_nmod_poly_zero(tmp, ctx);
-                flag_addmul_window_ui(tmp, x + b, cbt, 0, end - 1, ctx);
-                _fq_nmod_poly_normalise(tmp, ctx);
-                fq_nmod_poly_shift_left(tmp, tmp, 1, ctx);
-                fq_nmod_poly_add(out, out, tmp, ctx);
-            } else {
-                flag_addmul_window_ui(out, x + b, cbt, start - 1, end - 1, ctx);
+#if DR_MQ_FLAG_HAVE_SD_FFT
+/* Evaluate g_level(x_lo + t^K x_hi, t) mod t^{full_prec} at HALF FFT size (K = ceil(full_prec/2)):
+   - Transforms x_lo[1..m] directly from packed_x[1..m], frees packed_x immediately (-64 MiB at n=10),
+   - Packs and transforms x_hi[1..m] into *out_fx_hi,
+   - Evaluates the quadratic part across all threads via flag_sd_quad_tile_worker (zero N=2^21 jump!),
+   - Exports both X_lo and *out_fx_hi for zero-FFT reuse in flag_trace_norm_split! */
+static int flag_evaluate_single_split(fq_nmod_poly_t out,
+    flag_sd_cached_x0_t *X_lo, double **out_fx_hi, slong *out_max_x_hi,
+    fq_nmod_poly_struct **p_x, nmod_poly_struct **p_packed_x, slong level,
+    const ulong *coefficients, slong n, slong row,
+    slong full_prec, const fq_nmod_ctx_t ctx)
+{
+    *out_fx_hi = NULL;
+    *out_max_x_hi = 0;
+    flag_sd_cached_x0_clear(X_lo);
+
+    slong m = level - 1;
+    slong degree = fq_nmod_ctx_degree(ctx);
+    if (m < 2 || degree <= 1 || full_prec < 8 ||
+        !p_x || !*p_x || !p_packed_x || !*p_packed_x)
+        return 0;
+
+    fq_nmod_poly_struct *x = *p_x;
+    slong stride = 2 * degree - 1;
+    slong K = (full_prec + 1) / 2;
+    slong hi_prec = full_prec - K;
+    slong max_half = (K - 1) * stride + degree;
+    if (2 * max_half - 1 < 1024)
+        return 0;
+
+    nmod_poly_struct *packed_x = *p_packed_x;
+    slong max_x_lo = 0;
+    for (slong b = 1; b <= m; b++)
+        max_x_lo = FLINT_MAX(max_x_lo, FLINT_MIN(packed_x[b].length, max_half));
+    if (max_x_lo <= 0)
+        return 0;
+
+    mpn_ctx_struct *R = get_default_mpn_ctx();
+    ulong p = fq_nmod_ctx_prime(ctx);
+    slong num_pairs = m * (m + 1) / 2;
+    fmpz_t max_abs, hp;
+    fmpz_init(max_abs);
+    fmpz_init(hp);
+    fmpz_set_ui(hp, p == 2 ? 1 : (p >> 1));
+    fmpz_pow_ui(max_abs, hp, 3);
+    fmpz_mul_ui(max_abs, max_abs, (ulong)(2 * num_pairs));
+    fmpz_mul_ui(max_abs, max_abs, (ulong)max_half);
+    ulong np = flag_sd_choose_primes(R, max_abs);
+    fmpz_clear(hp);
+    fmpz_clear(max_abs);
+    if (np < 1)
+        return 0;
+
+    ulong max_plen = (ulong)(2 * max_half - 1);
+    ulong L = n_clog2(max_plen);
+    if (L < LG_BLK_SZ)
+        L = LG_BLK_SZ;
+    ulong N = n_pow2(L);
+    ulong lotrunc = n_round_up((ulong)max_x_lo, BLK_SZ);
+    ulong ztrunc = n_round_up(FLINT_MIN(N, max_plen), BLK_SZ);
+    slong max_t = flag_num_threads();
+
+    flag_crt_plan_t crt;
+    flag_crt_plan_init(&crt, R, np, ctx->mod);
+    for (ulong u = 0; u < np; u++)
+        sd_fft_ctx_fit_depth(&R->ffts[u], L);
+
+    double *fx_lo = flag_aligned_alloc(np * (ulong)m * ztrunc * sizeof(double));
+    slong wx0 = (N >= 1024) ? FLINT_MIN((slong)np * m, max_t) : 1;
+    flag_sd_fft_all_job jx0 = {
+        R, packed_x + 1, fx_lo, m, max_x_lo, wx0, np, L, N, lotrunc, ztrunc, p, 0
+    };
+    flag_parallel_run(flag_sd_fft_all_worker, &jx0, wx0);
+
+    /* Release full-length packed_x (~64 MiB at n=10) before allocating packed_hi & fx_hi! */
+    for (slong i = 0; i <= level; i++)
+        nmod_poly_clear(packed_x + i);
+    flint_free(packed_x);
+    *p_packed_x = NULL;
+
+    X_lo->R = R;
+    X_lo->fx = fx_lo;
+    X_lo->c_tab = NULL;
+    X_lo->m = m;
+    X_lo->max_x = max_x_lo;
+    X_lo->np = np;
+    X_lo->L = L;
+    X_lo->N = N;
+    X_lo->ztrunc = ztrunc;
+    X_lo->p = p;
+    X_lo->crt = crt;
+    X_lo->active = 1;
+
+    const ulong *coef = coefficients + row;
+    double *c_row = flint_malloc(np * (ulong)num_pairs * sizeof(double));
+    ulong half_p = p >> 1;
+    for (ulong u = 0; u < np; u++) {
+        sd_fft_ctx_struct *Q = &R->ffts[u];
+        ulong qn = Q->mod.n;
+        ulong invN = nmod_inv(N % qn, Q->mod);
+        double *cu = c_row + u * (ulong)num_pairs;
+        slong pair = 0;
+        for (slong b = 1; b <= m; b++) {
+            for (slong a = 1; a <= b; a++, pair++) {
+                ulong c = coef[(b * (b + 1) / 2 + a) * n];
+                if (!c) {
+                    cu[pair] = 0.0;
+                } else if (c <= half_p) {
+                    ulong cs = nmod_mul(c % qn, invN, Q->mod);
+                    cu[pair] = vec1d_reduce_0n_to_pmhn(cs, Q->p);
+                } else {
+                    ulong cs = nmod_mul((p - c) % qn, invN, Q->mod);
+                    if (cs)
+                        cs = qn - cs;
+                    cu[pair] = vec1d_reduce_0n_to_pmhn(cs, Q->p);
+                }
             }
         }
     }
-    _fq_nmod_poly_normalise(out, ctx);
-    fq_nmod_poly_clear(tmp, ctx);
+
+    double *fr = flag_aligned_alloc(np * ztrunc * sizeof(double));
+    slong wt = FLINT_MIN((slong)(np * (ztrunc / BLK_SZ)), max_t);
+
+    slong plen_lo = 2 * max_x_lo - 1;
+    slong out_w_lo = FLINT_MIN(full_prec * stride, FLINT_MIN((slong)ztrunc, plen_lo));
+    if (out_w_lo > 0) {
+        flag_sd_quad_tile_job jt0 = {
+            R, fx_lo, NULL, fr, c_row, m, 1, wt, np, ztrunc
+        };
+        flag_parallel_run(flag_sd_quad_tile_worker, &jt0, wt);
+        flag_sd_ifft_and_unpack(out, R, fr, &crt, 1, 0, out_w_lo,
+            full_prec, stride, np, L, N, ztrunc, ctx);
+    } else {
+        fq_nmod_poly_zero(out, ctx);
+    }
+
+    /* Add linear terms now so out[0] = B(0) is final (bhi << K has K >= 4 > 0)! */
+    flag_add_single_linear_terms(out, coef, n, m, x, level, 0, full_prec, ctx);
+
+    nmod_poly_struct *packed_hi = flint_malloc(m * sizeof(*packed_hi));
+    slong max_x_hi = 0;
+    for (slong b = 0; b < m; b++) {
+        nmod_poly_init(packed_hi + b, p);
+        flag_pack_series_slice(packed_hi + b, x + b + 1, stride, K, full_prec);
+        max_x_hi = FLINT_MAX(max_x_hi, packed_hi[b].length);
+    }
+
+    /* When B(0) != 0 (can_trace), release `x` (~40 MiB at n=10) BEFORE allocating fx_hi! */
+    if (out->length > 0 && !fq_nmod_is_zero(out->coeffs, ctx)) {
+        flag_series_clear(x, level + 1, ctx);
+        *p_x = NULL;
+    }
+
+    double *fx_hi = NULL;
+    if (max_x_hi > 0) {
+        ulong hitrunc = n_round_up((ulong)max_x_hi, BLK_SZ);
+        fx_hi = flag_aligned_alloc(np * (ulong)m * ztrunc * sizeof(double));
+        slong wx1 = (N >= 1024) ? FLINT_MIN((slong)np * m, max_t) : 1;
+        flag_sd_fft_all_job jx1 = {
+            R, packed_hi, fx_hi, m, max_x_hi, wx1, np, L, N, hitrunc, ztrunc, p, 0
+        };
+        flag_parallel_run(flag_sd_fft_all_worker, &jx1, wx1);
+    }
+    for (slong b = 0; b < m; b++)
+        nmod_poly_clear(packed_hi + b);
+    flint_free(packed_hi);
+
+    *out_fx_hi = fx_hi;
+    *out_max_x_hi = max_x_hi;
+
+    slong plen_hi = (max_x_hi > 0 && max_x_lo > 0) ? (max_x_lo + max_x_hi - 1) : 0;
+    slong out_w_hi = (hi_prec > 0) ? FLINT_MIN(hi_prec * stride, FLINT_MIN((slong)ztrunc, plen_hi)) : 0;
+    if (out_w_hi > 0) {
+        fq_nmod_poly_t bhi;
+        fq_nmod_poly_init(bhi, ctx);
+        flag_sd_quad_tile_job jt1 = {
+            R, fx_lo, fx_hi, fr, c_row, m, 1, wt, np, ztrunc
+        };
+        flag_parallel_run(flag_sd_quad_tile_worker, &jt1, wt);
+        flag_sd_ifft_and_unpack(bhi, R, fr, &crt, 1, 0, out_w_hi,
+            hi_prec, stride, np, L, N, ztrunc, ctx);
+        fq_nmod_poly_shift_left(bhi, bhi, K, ctx);
+        fq_nmod_poly_add(out, out, bhi, ctx);
+        fq_nmod_poly_clear(bhi, ctx);
+    }
+
+    flag_aligned_free(fr);
+    flint_free(c_row);
+    return 1;
 }
+#endif
 
 typedef struct {
     ulong **raw_acc;
@@ -1433,98 +2001,108 @@ static void flag_evaluate_residual(fq_nmod_poly_struct *values,
     int used_sd = 0;
 
 #if DR_MQ_FLAG_HAVE_SD_FFT
-    if (max_x > 0 && nlo < plen && plen >= 1024 && m >= 3) {
+    if (max_x > 0 && m >= 2 &&
+        ((nlo < plen && plen >= 1024) || (save_x0 && 2 * save_max_delta_words >= 2048))) {
         mpn_ctx_struct *R = get_default_mpn_ctx();
         ulong p = fq_nmod_ctx_prime(ctx);
-        /* If saving x0 for directional derivative (2 * m_pairs * max_d * (p/2)^3),
-           2 * num_pairs <= 2 * num_pairs is covered by multiplying bound by 2. */
+        slong cap_words = save_x0 ? FLINT_MAX(max_x, save_max_delta_words) : max_x;
         fmpz_t max_abs, hp;
         fmpz_init(max_abs);
         fmpz_init(hp);
         fmpz_set_ui(hp, p == 2 ? 1 : (p >> 1));
         fmpz_pow_ui(max_abs, hp, 3);
         fmpz_mul_ui(max_abs, max_abs, (ulong)(save_x0 ? 2 * num_pairs : num_pairs));
-        fmpz_mul_ui(max_abs, max_abs, (ulong)max_x);
+        fmpz_mul_ui(max_abs, max_abs, (ulong)cap_words);
         ulong np = flag_sd_choose_primes(R, max_abs);
         fmpz_clear(hp);
         fmpz_clear(max_abs);
 
         if (np >= 1) {
-            /* Cyclic middle product only needs N >= max(nhi, plen - nlo). When saving
-               x0 for directional derivatives J(x0)*delta (delta length <= save_max_delta_words),
-               we also need N >= max_x + save_max_delta_words - 1 (NOT 2*max_x - 1!), which
-               avoids crossing power-of-two FFT boundaries at precision = 2^level + 2! */
-            ulong cyc_need = (ulong)FLINT_MAX(nhi, plen - nlo);
-            ulong dir_need = save_x0 ? (ulong)(max_x + save_max_delta_words) : 0;
+            ulong cyc_need = (nlo < plen) ?
+                (ulong)FLINT_MAX(FLINT_MIN(nhi, plen), plen - nlo) : (ulong)plen;
+            ulong dir_need = save_x0 ? (ulong)(2 * cap_words - 1) : 0;
             ulong need_N = FLINT_MAX(cyc_need, dir_need);
             ulong L = n_clog2(need_N);
             if (L < LG_BLK_SZ)
                 L = LG_BLK_SZ;
             ulong N = n_pow2(L);
             ulong xtrunc = n_round_up((ulong)max_x, BLK_SZ);
-            ulong ztrunc = n_round_up(FLINT_MIN(N, (ulong)plen), BLK_SZ);
-            slong out_w = FLINT_MIN(nhi, plen) - nlo;
+            ulong zt_len = save_x0 ? FLINT_MAX((ulong)plen, dir_need) : (ulong)plen;
+            ulong ztrunc = n_round_up(FLINT_MIN(N, zt_len), BLK_SZ);
+            slong out_w = (nlo < plen) ? (FLINT_MIN(nhi, plen) - nlo) : 0;
 
             flag_crt_plan_t crt;
             flag_crt_plan_init(&crt, R, np, ctx->mod);
             for (ulong u = 0; u < np; u++)
                 sd_fft_ctx_fit_depth(&R->ffts[u], L);
 
-            double *fx = flint_aligned_alloc(64, np * (ulong)m * ztrunc * sizeof(double));
-            double *c_tab = flint_malloc(np * (ulong)(num_pairs * count) * sizeof(double));
+            double *fx = flag_aligned_alloc(np * (ulong)m * ztrunc * sizeof(double));
             slong max_t = flag_num_threads();
-            ulong half_p = p >> 1;
-
-            for (ulong u = 0; u < np; u++) {
-                sd_fft_ctx_struct *Q = &R->ffts[u];
-                ulong qn = Q->mod.n;
-                ulong invN = nmod_inv(N % qn, Q->mod);
-                double *cu = c_tab + u * (ulong)(num_pairs * count);
-                slong pair = 0;
-                for (slong b = 1; b <= m; b++) {
-                    for (slong a = 1; a <= b; a++, pair++) {
-                        const ulong *col = coef + (b * (b + 1) / 2 + a) * n;
-                        for (slong i = 0; i < count; i++) {
-                            ulong c = col[i];
-                            if (!c) {
-                                cu[pair * count + i] = 0.0;
-                            } else if (c <= half_p) {
-                                ulong cs = nmod_mul(c % qn, invN, Q->mod);
-                                cu[pair * count + i] = vec1d_reduce_0n_to_pmhn(cs, Q->p);
-                            } else {
-                                ulong cs = nmod_mul((p - c) % qn, invN, Q->mod);
-                                if (cs)
-                                    cs = qn - cs;
-                                cu[pair * count + i] = vec1d_reduce_0n_to_pmhn(cs, Q->p);
-                            }
-                        }
-                    }
-                }
-            }
-
             slong wx = (N >= 1024) ? FLINT_MIN((slong)np * m, max_t) : 1;
             flag_sd_fft_all_job jx = {R, packed_x + 1, fx, m, max_x, wx, np, L, N, xtrunc, ztrunc, p, 0};
             flag_parallel_run(flag_sd_fft_all_worker, &jx, wx);
 
-            double *fr = flint_aligned_alloc(64, np * (ulong)count * ztrunc * sizeof(double));
-            slong wt = FLINT_MIN((slong)(np * (ztrunc / BLK_SZ)), max_t);
-            flag_sd_quad_tile_job jt = {R, fx, NULL, fr, c_tab, m, count, wt, np, ztrunc};
-            flag_parallel_run(flag_sd_quad_tile_worker, &jt, wt);
-            if (!(save_x0 && count == m && dir_need <= ztrunc)) {
-                flint_free(c_tab);
-                flint_aligned_free(fx);
-                fx = NULL;
-                c_tab = NULL;
-            }
+            if (out_w > 0) {
+                double *c_tab = flint_malloc(np * (ulong)(num_pairs * count) * sizeof(double));
+                ulong half_p = p >> 1;
 
-            flag_sd_ifft_and_unpack(values, R, fr, &crt, count, nlo, out_w, width, stride,
-                np, L, N, ztrunc, ctx);
-            flint_aligned_free(fr);
+                for (ulong u = 0; u < np; u++) {
+                    sd_fft_ctx_struct *Q = &R->ffts[u];
+                    ulong qn = Q->mod.n;
+                    ulong invN = nmod_inv(N % qn, Q->mod);
+                    double *cu = c_tab + u * (ulong)(num_pairs * count);
+                    slong pair = 0;
+                    for (slong b = 1; b <= m; b++) {
+                        for (slong a = 1; a <= b; a++, pair++) {
+                            const ulong *col = coef + (b * (b + 1) / 2 + a) * n;
+                            for (slong i = 0; i < count; i++) {
+                                ulong c = col[i];
+                                if (!c) {
+                                    cu[pair * count + i] = 0.0;
+                                } else if (c <= half_p) {
+                                    ulong cs = nmod_mul(c % qn, invN, Q->mod);
+                                    cu[pair * count + i] = vec1d_reduce_0n_to_pmhn(cs, Q->p);
+                                } else {
+                                    ulong cs = nmod_mul((p - c) % qn, invN, Q->mod);
+                                    if (cs)
+                                        cs = qn - cs;
+                                    cu[pair * count + i] = vec1d_reduce_0n_to_pmhn(cs, Q->p);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                int keep_fx = (save_x0 && count == m && dir_need <= ztrunc);
+                double *fr = (!keep_fx && count <= m) ? fx :
+                    flag_aligned_alloc(np * (ulong)count * ztrunc * sizeof(double));
+                slong wt = FLINT_MIN((slong)(np * (ztrunc / BLK_SZ)), max_t);
+                flag_sd_quad_tile_job jt = {R, fx, NULL, fr, c_tab, m, count, wt, np, ztrunc};
+                flag_parallel_run(flag_sd_quad_tile_worker, &jt, wt);
+                flint_free(c_tab);
+
+                if (!keep_fx) {
+                    if (fr != fx)
+                        flag_aligned_free(fx);
+                    fx = NULL;
+                }
+
+                flag_sd_ifft_and_unpack(values, R, fr, &crt, count, nlo, out_w, width, stride,
+                    np, L, N, ztrunc, ctx);
+                flag_aligned_free(fr);
+            } else {
+                for (slong i = 0; i < count; i++)
+                    fq_nmod_poly_zero(values + i, ctx);
+                if (!(save_x0 && count == m && dir_need <= ztrunc)) {
+                    flag_aligned_free(fx);
+                    fx = NULL;
+                }
+            }
 
             if (fx) {
                 save_x0->R = R;
                 save_x0->fx = fx;
-                save_x0->c_tab = c_tab;
+                save_x0->c_tab = NULL;
                 save_x0->m = m;
                 save_x0->max_x = max_x;
                 save_x0->np = np;
@@ -1534,9 +2112,6 @@ static void flag_evaluate_residual(fq_nmod_poly_struct *values,
                 save_x0->p = p;
                 save_x0->crt = crt;
                 save_x0->active = 1;
-            } else {
-                flint_free(c_tab);
-                flint_aligned_free(fx);
             }
             used_sd = 1;
         }
@@ -1679,7 +2254,7 @@ static void flag_sd_prepare_x0_window(flag_sd_cached_x0_t *X,
     if (np < 1)
         return;
 
-    ulong need_N = (ulong)FLINT_MAX(nhi, max_plen - nlo);
+    ulong need_N = (ulong)FLINT_MAX(FLINT_MIN(nhi, max_plen), max_plen - nlo);
     ulong L = n_clog2(need_N);
     if (L < LG_BLK_SZ)
         L = LG_BLK_SZ;
@@ -1692,7 +2267,7 @@ static void flag_sd_prepare_x0_window(flag_sd_cached_x0_t *X,
     for (ulong u = 0; u < np; u++)
         sd_fft_ctx_fit_depth(&R->ffts[u], L);
 
-    double *fx = flint_aligned_alloc(64, np * (ulong)m * ztrunc * sizeof(double));
+    double *fx = flag_aligned_alloc(np * (ulong)m * ztrunc * sizeof(double));
     double *c_tab = flint_malloc(np * (ulong)(num_pairs * m) * sizeof(double));
     ulong half_p = p >> 1;
 
@@ -1740,13 +2315,204 @@ static void flag_sd_prepare_x0_window(flag_sd_cached_x0_t *X,
     X->crt = crt;
     X->active = 1;
 }
+
+typedef struct {
+    mpn_ctx_struct *R;
+    const double *fx;     /* [np * m * ztrunc], unscaled */
+    const double *jc_tab; /* [np * m * m * m], centered unscaled Jacobian coeffs */
+    double *fa;           /* [np * m * m * ztrunc], output */
+    slong m, workers;
+    ulong np, ztrunc;
+} flag_sd_jac_synth_job;
+
+static void flag_sd_jac_synth_worker(slong worker, void *arg)
+{
+    const flag_sd_jac_synth_job *job = arg;
+    ulong zt = job->ztrunc, ntiles = zt / BLK_SZ;
+    ulong total_tiles = job->np * ntiles;
+    slong m = job->m, sq = m * m;
+    slong grain_w = FLINT_MAX((slong)1,
+        (slong)((total_tiles * (ulong)BLK_SZ * (ulong)(sq * m)) >> 16));
+    slong eff_w = FLINT_MIN(job->workers, FLINT_MIN((slong)total_tiles, grain_w));
+    if (worker >= eff_w)
+        return;
+
+    double *x_tile = flag_aligned_alloc((size_t)m * BLK_SZ * sizeof(double));
+    for (ulong task = (ulong)worker; task < total_tiles; task += (ulong)eff_w) {
+        ulong u = task / ntiles;
+        ulong off = (task % ntiles) * BLK_SZ;
+        sd_fft_ctx_struct *Q = &job->R->ffts[u];
+        vec8d vn = vec8d_set_d(Q->p), vninv = vec8d_set_d(Q->pinv);
+        const double *fxu = job->fx + u * (ulong)m * zt + off;
+        const double *jcu = job->jc_tab + u * (ulong)(sq * m);
+        double *fau = job->fa + u * (ulong)sq * zt + off;
+
+        for (slong a = 0; a < m; a++)
+            memcpy(x_tile + (size_t)a * BLK_SZ, fxu + (size_t)a * zt, BLK_SZ * sizeof(double));
+
+        slong cell = 0;
+        for (; cell + 4 <= sq; cell += 4) {
+            const double *c0 = jcu + (cell + 0) * m;
+            const double *c1 = jcu + (cell + 1) * m;
+            const double *c2 = jcu + (cell + 2) * m;
+            const double *c3 = jcu + (cell + 3) * m;
+            double *d0 = fau + (size_t)(cell + 0) * zt;
+            double *d1 = d0 + zt, *d2 = d1 + zt, *d3 = d2 + zt;
+            for (ulong t = 0; t < BLK_SZ; t += 8) {
+                vec8d s0 = vec8d_zero(), s1 = vec8d_zero(), s2 = vec8d_zero(), s3 = vec8d_zero();
+                for (slong a = 0; a < m; a++) {
+                    vec8d vx = vec8d_load(x_tile + (size_t)a * BLK_SZ + t);
+                    if (c0[a] != 0.0) s0 = vec8d_add(s0, vec8d_mulmod(vx, vec8d_set_d(c0[a]), vn, vninv));
+                    if (c1[a] != 0.0) s1 = vec8d_add(s1, vec8d_mulmod(vx, vec8d_set_d(c1[a]), vn, vninv));
+                    if (c2[a] != 0.0) s2 = vec8d_add(s2, vec8d_mulmod(vx, vec8d_set_d(c2[a]), vn, vninv));
+                    if (c3[a] != 0.0) s3 = vec8d_add(s3, vec8d_mulmod(vx, vec8d_set_d(c3[a]), vn, vninv));
+                    if ((a & 3) == 3) {
+                        s0 = vec8d_reduce_to_pm1n(s0, vn, vninv);
+                        s1 = vec8d_reduce_to_pm1n(s1, vn, vninv);
+                        s2 = vec8d_reduce_to_pm1n(s2, vn, vninv);
+                        s3 = vec8d_reduce_to_pm1n(s3, vn, vninv);
+                    }
+                }
+                vec8d_store(d0 + t, vec8d_reduce_to_pm1n(s0, vn, vninv));
+                vec8d_store(d1 + t, vec8d_reduce_to_pm1n(s1, vn, vninv));
+                vec8d_store(d2 + t, vec8d_reduce_to_pm1n(s2, vn, vninv));
+                vec8d_store(d3 + t, vec8d_reduce_to_pm1n(s3, vn, vninv));
+            }
+        }
+        for (; cell < sq; cell++) {
+            const double *cc = jcu + cell * m;
+            double *dc = fau + (size_t)cell * zt;
+            for (ulong t = 0; t < BLK_SZ; t += 8) {
+                vec8d sc = vec8d_zero();
+                for (slong a = 0; a < m; a++) {
+                    if (cc[a] != 0.0)
+                        sc = vec8d_add(sc, vec8d_mulmod(
+                            vec8d_load(x_tile + (size_t)a * BLK_SZ + t),
+                            vec8d_set_d(cc[a]), vn, vninv));
+                    if ((a & 3) == 3)
+                        sc = vec8d_reduce_to_pm1n(sc, vn, vninv);
+                }
+                vec8d_store(dc + t, vec8d_reduce_to_pm1n(sc, vn, vninv));
+            }
+        }
+    }
+    flag_aligned_free(x_tile);
+}
+
+/* Synthesize explicit m x m frequency-domain quadratic Jacobian directly from only m
+   forward transforms of x[1..m] (zero flag_evaluate_jacobian, zero m^2 forward FFTs!),
+   cutting each shallow CDQ node visit from 486 mulmods/pt down to 81 mulmods/pt! */
+static void flag_sd_prepare_jac_window(flag_sd_cached_mat_t *J,
+    const ulong *coefficients, slong n, const nmod_poly_struct *packed_x,
+    slong m, slong w_lo, slong len, slong stride, const fq_nmod_ctx_t ctx)
+{
+    flag_sd_cached_mat_clear(J);
+    slong nhi = len * stride, nlo = w_lo * stride;
+    slong max_x = 0;
+    for (slong b = 1; b <= m; b++)
+        max_x = FLINT_MAX(max_x, FLINT_MIN(packed_x[b].length, nhi));
+    slong max_d = w_lo * stride;
+    if (max_x <= 0 || max_d <= 0 || m < 2)
+        return;
+    slong max_plen = max_x + max_d - 1;
+    if (max_plen < 1024 || nlo >= max_plen)
+        return;
+
+    ulong need_N = (ulong)FLINT_MAX(FLINT_MIN(nhi, max_plen), max_plen - nlo);
+    ulong L = n_clog2(need_N);
+    if (L < LG_BLK_SZ)
+        L = LG_BLK_SZ;
+    ulong N = n_pow2(L);
+    ulong ztrunc = n_round_up(FLINT_MIN(N, (ulong)max_plen), BLK_SZ);
+    /* Cap explicit m^2 Jacobian sd_fft cache at ztrunc <= 65536 (<= 81 MiB at n=10). */
+    if (ztrunc > 65536)
+        return;
+
+    mpn_ctx_struct *R = get_default_mpn_ctx();
+    ulong p = fq_nmod_ctx_prime(ctx);
+    fmpz_t max_abs, hp;
+    fmpz_init(max_abs);
+    fmpz_init(hp);
+    fmpz_set_ui(hp, p == 2 ? 1 : (p >> 1));
+    fmpz_pow_ui(max_abs, hp, 3);
+    fmpz_mul_ui(max_abs, max_abs, (ulong)(m * m));
+    fmpz_mul_ui(max_abs, max_abs, (ulong)FLINT_MIN(max_x, max_d));
+    ulong np = flag_sd_choose_primes(R, max_abs);
+    fmpz_clear(hp);
+    fmpz_clear(max_abs);
+    if (np < 1)
+        return;
+
+    ulong xtrunc = n_round_up((ulong)max_x, BLK_SZ);
+    flag_crt_plan_t crt;
+    flag_crt_plan_init(&crt, R, np, ctx->mod);
+    for (ulong u = 0; u < np; u++)
+        sd_fft_ctx_fit_depth(&R->ffts[u], L);
+
+    slong max_t = flag_num_threads();
+    double *fx = flag_aligned_alloc(np * (ulong)m * ztrunc * sizeof(double));
+    slong wx = (N >= 1024) ? FLINT_MIN((slong)np * m, max_t) : 1;
+    flag_sd_fft_all_job jx = {R, packed_x + 1, fx, m, max_x, wx, np, L, N, xtrunc, ztrunc, p, 0};
+    flag_parallel_run(flag_sd_fft_all_worker, &jx, wx);
+
+    slong sq = m * m;
+    double *jc_tab = flint_malloc(np * (ulong)(sq * m) * sizeof(double));
+    ulong half_p = p >> 1;
+    for (ulong u = 0; u < np; u++) {
+        sd_fft_ctx_struct *Q = &R->ffts[u];
+        ulong qn = Q->mod.n;
+        double *jcu = jc_tab + u * (ulong)(sq * m);
+        for (slong i = 0; i < m; i++) {
+            for (slong b = 1; b <= m; b++) {
+                for (slong a = 1; a <= m; a++) {
+                    slong lo = FLINT_MIN(a, b), hi = FLINT_MAX(a, b);
+                    ulong c = coefficients[(hi * (hi + 1) / 2 + lo) * n + i];
+                    if (a == b && c)
+                        c = nmod_add(c, c, ctx->mod);
+                    double val;
+                    if (!c) {
+                        val = 0.0;
+                    } else if (c <= half_p) {
+                        val = vec1d_reduce_0n_to_pmhn(c % qn, Q->p);
+                    } else {
+                        ulong cm = (p - c) % qn;
+                        val = vec1d_reduce_0n_to_pmhn(cm ? (qn - cm) : 0, Q->p);
+                    }
+                    jcu[(i * m + (b - 1)) * m + (a - 1)] = val;
+                }
+            }
+        }
+    }
+
+    double *fa = flag_aligned_alloc(np * (ulong)sq * ztrunc * sizeof(double));
+    slong wt = FLINT_MIN((slong)(np * (ztrunc / BLK_SZ)), max_t);
+    flag_sd_jac_synth_job js = {R, fx, jc_tab, fa, m, wt, np, ztrunc};
+    flag_parallel_run(flag_sd_jac_synth_worker, &js, wt);
+
+    flint_free(jc_tab);
+    flag_aligned_free(fx);
+
+    J->R = R;
+    J->fa = fa;
+    J->rows = m;
+    J->inner = m;
+    J->max_a = max_x;
+    J->np = np;
+    J->L = L;
+    J->N = N;
+    J->ztrunc = ztrunc;
+    J->p = p;
+    J->crt = crt;
+    J->active = 1;
+}
 #endif
 
 #define FLAG_CDQ_MAX_DEPTH 24
+#define FLAG_CDQ_JAC_SLOTS 2
 
 typedef struct {
     const ulong *coefficients;
-    slong n, level, m, stride, base_limit, total_width;
+    slong n, level, m, stride, base_limit, total_width, known;
     const fq_nmod_poly_struct *x;
     const nmod_poly_struct *packed_x;
     const nmod_poly_struct *inv_p;
@@ -1754,9 +2520,13 @@ typedef struct {
     nmod_poly_struct *vec_p;
     fq_nmod_poly_struct **p_jacobian;
     int jac_ready;
+    fq_nmod_poly_struct **d_lo;
+    fq_nmod_poly_struct **d_hi;
+    fq_nmod_poly_struct **d_jd;
 #if DR_MQ_FLAG_HAVE_SD_FFT
     const flag_sd_cached_mat_t *inv_fft;
-    flag_sd_cached_x0_t depth_x0[FLAG_CDQ_MAX_DEPTH];
+    flag_sd_cached_mat_t *depth_jac; /* persistent across Newton steps for len = 64, 128 */
+    flag_sd_cached_x0_t *depth_x0;
 #endif
     const fq_nmod_ctx_struct *ctx;
 } flag_cdq_ctx_t;
@@ -1764,21 +2534,15 @@ typedef struct {
 /* Recursively solve J(x, t) * delta_out(t) == rem_res[offset .. offset + len) (mod t^len)
    in O(m^2 * d * len * log^2(d * len)) operations without extending J^(-1) past base_limit! */
 static void flag_cdq_solve(fq_nmod_poly_struct *delta_out,
-    fq_nmod_poly_struct *rem_res, slong offset, slong len, flag_cdq_ctx_t *cdq)
+    fq_nmod_poly_struct *rem_res, slong offset, slong len, int rec_d,
+    flag_cdq_ctx_t *cdq)
 {
     slong m = cdq->m, stride = cdq->stride;
     const fq_nmod_ctx_struct *ctx = cdq->ctx;
 
     if (len <= cdq->base_limit) {
-        fq_nmod_poly_t slice;
-        fq_nmod_poly_init(slice, ctx);
-        for (slong i = 0; i < m; i++) {
-            fq_nmod_poly_zero(slice, ctx);
-            flag_addmul_window_ui(slice, rem_res + i, 1, offset, offset + len, ctx);
-            _fq_nmod_poly_normalise(slice, ctx);
-            flag_pack_series(cdq->vec_p + i, slice, stride, len);
-        }
-        fq_nmod_poly_clear(slice, ctx);
+        for (slong i = 0; i < m; i++)
+            flag_pack_series_slice(cdq->vec_p + i, rem_res + i, stride, offset, offset + len);
 
 #if DR_MQ_FLAG_HAVE_SD_FFT
         if (cdq->inv_fft->active)
@@ -1801,12 +2565,23 @@ static void flag_cdq_solve(fq_nmod_poly_struct *delta_out,
     }
     slong w_hi = len - w_lo;
 
-    fq_nmod_poly_struct *delta_lo = flag_series_init(m, ctx);
-    fq_nmod_poly_struct *delta_hi = flag_series_init(m, ctx);
-    fq_nmod_poly_struct *j_delta = flag_series_init(m, ctx);
+    if (!cdq->d_lo[rec_d]) {
+        cdq->d_lo[rec_d] = flag_series_init(m, ctx);
+        cdq->d_hi[rec_d] = flag_series_init(m, ctx);
+        cdq->d_jd[rec_d] = flag_series_init(m, ctx);
+    } else {
+        for (slong i = 0; i < m; i++) {
+            fq_nmod_poly_zero(cdq->d_lo[rec_d] + i, ctx);
+            fq_nmod_poly_zero(cdq->d_hi[rec_d] + i, ctx);
+            fq_nmod_poly_zero(cdq->d_jd[rec_d] + i, ctx);
+        }
+    }
+    fq_nmod_poly_struct *delta_lo = cdq->d_lo[rec_d];
+    fq_nmod_poly_struct *delta_hi = cdq->d_hi[rec_d];
+    fq_nmod_poly_struct *j_delta  = cdq->d_jd[rec_d];
 
     /* 1. Solve low part [offset, offset + w_lo) */
-    flag_cdq_solve(delta_lo, rem_res, offset, w_lo, cdq);
+    flag_cdq_solve(delta_lo, rem_res, offset, w_lo, rec_d + 1, cdq);
 
     /* 2. Middle product update: rem_res[offset + w_lo .. offset + len) -= (J(x) * delta_lo)[w_lo .. len) */
     for (slong i = 0; i < m; i++)
@@ -1816,7 +2591,21 @@ static void flag_cdq_solve(fq_nmod_poly_struct *delta_out,
 #if DR_MQ_FLAG_HAVE_SD_FFT
     int is_pow2 = (len == (w_lo << 1));
     int slot = depth_bit + 1;
-    if (is_pow2 && slot < FLAG_CDQ_MAX_DEPTH && 2 * len <= cdq->total_width) {
+    int jslot = (len == 64) ? 0 : ((len == 128) ? 1 : -1);
+    if (is_pow2 && jslot >= 0 && len <= cdq->known) {
+        if (!cdq->depth_jac[jslot].active)
+            flag_sd_prepare_jac_window(&cdq->depth_jac[jslot], cdq->coefficients,
+                cdq->n, cdq->packed_x, m, w_lo, len, stride, ctx);
+        if (cdq->depth_jac[jslot].active) {
+            flag_sd_cached_mat_mul_vec(j_delta, &cdq->depth_jac[jslot], NULL,
+                cdq->vec_p, w_lo, len, ctx);
+            flag_add_jac_linear_terms(j_delta, cdq->coefficients, cdq->n, m,
+                delta_lo, cdq->level, w_lo, len, ctx);
+            used_sd_dir = 1;
+        }
+    }
+    if (!used_sd_dir && is_pow2 && slot < FLAG_CDQ_MAX_DEPTH &&
+        2 * len <= cdq->total_width && len <= cdq->known) {
         if (!cdq->depth_x0[slot].active)
             flag_sd_prepare_x0_window(&cdq->depth_x0[slot], cdq->coefficients,
                 cdq->n, cdq->packed_x, m, w_lo, len, stride, ctx);
@@ -1825,11 +2614,7 @@ static void flag_cdq_solve(fq_nmod_poly_struct *delta_out,
                 cdq->n, delta_lo, cdq->vec_p, cdq->level, w_lo, len, ctx);
             used_sd_dir = 1;
         }
-    } else {
-        if (w_hi <= cdq->base_limit) {
-            for (int d = 0; d < FLAG_CDQ_MAX_DEPTH; d++)
-                flag_sd_cached_x0_clear(&cdq->depth_x0[d]);
-        }
+    } else if (!used_sd_dir) {
         flag_sd_cached_x0_t tmp_x0;
         flag_sd_cached_x0_init(&tmp_x0);
         flag_sd_prepare_x0_window(&tmp_x0, cdq->coefficients, cdq->n,
@@ -1862,23 +2647,15 @@ static void flag_cdq_solve(fq_nmod_poly_struct *delta_out,
         flag_mat_mul_prepacked(j_delta, *cdq->p_jac_p, cdq->vec_p, m, m, 1, w_lo, len, ctx);
     }
 
-    for (slong i = 0; i < m; i++) {
-        fq_nmod_poly_shift_left(j_delta + i, j_delta + i, offset + w_lo, ctx);
-        fq_nmod_poly_sub(rem_res + i, rem_res + i, j_delta + i, ctx);
-    }
+    for (slong i = 0; i < m; i++)
+        flag_poly_sub_shifted_inplace(rem_res + i, j_delta + i, offset + w_lo, ctx);
 
     /* 3. Solve high part [offset + w_lo, offset + len) */
-    flag_cdq_solve(delta_hi, rem_res, offset + w_lo, w_hi, cdq);
+    flag_cdq_solve(delta_hi, rem_res, offset + w_lo, w_hi, rec_d + 1, cdq);
 
     /* 4. Combine delta_out = delta_lo + (delta_hi << w_lo) */
-    for (slong i = 0; i < m; i++) {
-        fq_nmod_poly_shift_left(delta_hi + i, delta_hi + i, w_lo, ctx);
-        fq_nmod_poly_add(delta_out + i, delta_lo + i, delta_hi + i, ctx);
-    }
-
-    flag_series_clear(j_delta, m, ctx);
-    flag_series_clear(delta_hi, m, ctx);
-    flag_series_clear(delta_lo, m, ctx);
+    for (slong i = 0; i < m; i++)
+        flag_poly_concat_disjoint(delta_out + i, delta_lo + i, w_lo, delta_hi + i, ctx);
 }
 
 static int flag_lift(fq_nmod_poly_struct *x, nmod_poly_struct *packed_x,
@@ -1932,9 +2709,18 @@ static int flag_lift(fq_nmod_poly_struct *x, nmod_poly_struct *packed_x,
     for (slong i = 0; i < m; i++)
         nmod_poly_init(vec_p + i, prime);
 
+    fq_nmod_poly_struct *cdq_lo[FLAG_CDQ_MAX_DEPTH] = {NULL};
+    fq_nmod_poly_struct *cdq_hi[FLAG_CDQ_MAX_DEPTH] = {NULL};
+    fq_nmod_poly_struct *cdq_jd[FLAG_CDQ_MAX_DEPTH] = {NULL};
 #if DR_MQ_FLAG_HAVE_SD_FFT
     flag_sd_cached_mat_t inv_fft;
     flag_sd_cached_mat_init(&inv_fft);
+    flag_sd_cached_mat_t depth_jac[FLAG_CDQ_JAC_SLOTS];
+    for (int js = 0; js < FLAG_CDQ_JAC_SLOTS; js++)
+        flag_sd_cached_mat_init(&depth_jac[js]);
+    flag_sd_cached_x0_t depth_x0[FLAG_CDQ_MAX_DEPTH];
+    for (int d = 0; d < FLAG_CDQ_MAX_DEPTH; d++)
+        flag_sd_cached_x0_init(&depth_x0[d]);
 #endif
 
     for (slong i = 1; i <= m; i++)
@@ -1986,27 +2772,37 @@ static int flag_lift(fq_nmod_poly_struct *x, nmod_poly_struct *packed_x,
                 flag_mat_mul_prepacked(correction, inv_p, vec_p, m, m, 1, 0, width, ctx);
         } else {
             flag_cdq_ctx_t cdq = {
-                coefficients, n, level, m, stride, inverse_order, width,
+                coefficients, n, level, m, stride, inverse_order, width, known,
                 x, packed_x, inv_p, &jac_p, vec_p, &jacobian, 0,
+                cdq_lo, cdq_hi, cdq_jd,
 #if DR_MQ_FLAG_HAVE_SD_FFT
-                &inv_fft, {{0}},
+                &inv_fft, depth_jac, depth_x0,
 #endif
                 ctx
             };
+            flag_cdq_solve(correction, residual, 0, width, 0, &cdq);
 #if DR_MQ_FLAG_HAVE_SD_FFT
-            for (int d = 0; d < FLAG_CDQ_MAX_DEPTH; d++)
-                flag_sd_cached_x0_init(&cdq.depth_x0[d]);
+            if (step_idx == nsteps - 1) {
+                for (int d = 0; d < FLAG_CDQ_MAX_DEPTH; d++)
+                    flag_sd_cached_x0_clear(&depth_x0[d]);
+                for (int js = 0; js < FLAG_CDQ_JAC_SLOTS; js++)
+                    flag_sd_cached_mat_clear(&depth_jac[js]);
+            }
 #endif
-            flag_cdq_solve(correction, residual, 0, width, &cdq);
-#if DR_MQ_FLAG_HAVE_SD_FFT
-            for (int d = 0; d < FLAG_CDQ_MAX_DEPTH; d++)
-                flag_sd_cached_x0_clear(&cdq.depth_x0[d]);
-#endif
+            if (step_idx == nsteps - 1) {
+                for (int d = 0; d < FLAG_CDQ_MAX_DEPTH; d++) {
+                    if (cdq_lo[d]) {
+                        flag_series_clear(cdq_lo[d], m, ctx);
+                        flag_series_clear(cdq_hi[d], m, ctx);
+                        flag_series_clear(cdq_jd[d], m, ctx);
+                        cdq_lo[d] = cdq_hi[d] = cdq_jd[d] = NULL;
+                    }
+                }
+            }
         }
 
         for (slong i = 0; i < m; i++) {
-            fq_nmod_poly_shift_left(correction + i, correction + i, known, ctx);
-            fq_nmod_poly_sub(x + i + 1, x + i + 1, correction + i, ctx);
+            flag_poly_sub_shifted_inplace(x + i + 1, correction + i, known, ctx);
             flag_pack_series_extend(packed_x + i + 1, x + i + 1, stride, known, target);
         }
 
@@ -2065,7 +2861,18 @@ static int flag_lift(fq_nmod_poly_struct *x, nmod_poly_struct *packed_x,
         }
     }
 
+    for (int d = 0; d < FLAG_CDQ_MAX_DEPTH; d++) {
+        if (cdq_lo[d]) {
+            flag_series_clear(cdq_lo[d], m, ctx);
+            flag_series_clear(cdq_hi[d], m, ctx);
+            flag_series_clear(cdq_jd[d], m, ctx);
+        }
+    }
 #if DR_MQ_FLAG_HAVE_SD_FFT
+    for (int d = 0; d < FLAG_CDQ_MAX_DEPTH; d++)
+        flag_sd_cached_x0_clear(&depth_x0[d]);
+    for (int js = 0; js < FLAG_CDQ_JAC_SLOTS; js++)
+        flag_sd_cached_mat_clear(&depth_jac[js]);
     flag_sd_cached_mat_clear(&inv_fft);
 #endif
     for (slong i = 0; i < m; i++)
@@ -2146,9 +2953,20 @@ static void flag_div_series_packed(fq_nmod_poly_t out, const fq_nmod_poly_t num,
     nmod_poly_t num_p, qlo_p;
     nmod_poly_init(num_p, prime);
     nmod_poly_init(qlo_p, prime);
-    flag_pack_series(num_p, num, stride, precision);
+    flag_pack_series(num_p, num, stride, k);
 
-    flag_mat_mul_prepacked(out, num_p, inv_p, 1, 1, 1, 0, k, ctx);
+#if DR_MQ_FLAG_HAVE_SD_FFT
+    flag_sd_cached_mat_t inv_fft;
+    flag_sd_cached_mat_init(&inv_fft);
+    if (k < precision) {
+        slong max_cap = (k - 1) * stride + fq_nmod_ctx_degree(ctx);
+        flag_sd_cached_mat_prepare(&inv_fft, inv_p, 1, 1, max_cap, max_cap, ctx);
+    }
+    if (inv_fft.active)
+        flag_sd_cached_mat_mul_vec(out, &inv_fft, inv_p, num_p, 0, k, ctx);
+    else
+#endif
+        flag_mat_mul_prepacked(out, inv_p, num_p, 1, 1, 1, 0, k, ctx);
     if (k < precision) {
         slong rem = precision - k;
         flag_pack_series(qlo_p, out, stride, k);
@@ -2158,10 +2976,19 @@ static void flag_div_series_packed(fq_nmod_poly_t out, const fq_nmod_poly_t num,
         _fq_nmod_poly_normalise(upd, ctx);
         fq_nmod_poly_sub(upd, upd, prod, ctx);
         flag_pack_series(prod_p, upd, stride, rem);
-        flag_mat_mul_prepacked(prod, inv_p, prod_p, 1, 1, 1, 0, rem, ctx);
+#if DR_MQ_FLAG_HAVE_SD_FFT
+        if (inv_fft.active)
+            flag_sd_cached_mat_mul_vec(prod, &inv_fft, inv_p, prod_p, 0, rem, ctx);
+        else
+#endif
+            flag_mat_mul_prepacked(prod, inv_p, prod_p, 1, 1, 1, 0, rem, ctx);
         fq_nmod_poly_shift_left(prod, prod, k, ctx);
         fq_nmod_poly_add(out, out, prod, ctx);
     }
+
+#if DR_MQ_FLAG_HAVE_SD_FFT
+    flag_sd_cached_mat_clear(&inv_fft);
+#endif
 
     nmod_poly_clear(qlo_p);
     nmod_poly_clear(num_p);
@@ -2197,7 +3024,7 @@ static void flag_sd_dual_stream_worker(slong worker, void *arg)
     dot_params_t params = _nmod_vec_dot_params(job->basis_trace->length, mod);
     int previous = flint_set_num_workers(0);
 
-    double *scratch = flint_aligned_alloc(64, np * N * sizeof(double));
+    double *scratch = flag_aligned_alloc(np * N * sizeof(double));
     ulong *block = flint_malloc(stride * sizeof(ulong));
     nmod_poly_t trace;
     nmod_poly_init2(trace, mod.n, precision);
@@ -2250,7 +3077,7 @@ static void flag_sd_dual_stream_worker(slong worker, void *arg)
 
     nmod_poly_clear(trace);
     flint_free(block);
-    flint_aligned_free(scratch);
+    flag_aligned_free(scratch);
     flint_reset_num_workers(previous);
 }
 #endif
@@ -2555,7 +3382,7 @@ static int flag_trace_norm(nmod_poly_struct *factor, const nmod_poly_struct *pac
                 for (ulong u = 0; u < np; u++)
                     sd_fft_ctx_fit_depth(&R->ffts[u], L);
 
-                double *flogd = flint_aligned_alloc(64, np * ztrunc * sizeof(double));
+                double *flogd = flag_aligned_alloc(np * ztrunc * sizeof(double));
                 slong wl = FLINT_MIN((slong)np, max_t);
                 flag_sd_fft_all_job jl = {R, packed_logd, flogd, 1, max_l, wl, np, L, N, ltrunc, ztrunc, prime, 1};
                 flag_parallel_run(flag_sd_fft_all_worker, &jl, wl);
@@ -2567,7 +3394,7 @@ static int flag_trace_norm(nmod_poly_struct *factor, const nmod_poly_struct *pac
                     np, L, N, xtrunc, ztrunc, prime
                 };
                 flag_parallel_run(flag_sd_dual_stream_worker, &js, wt);
-                flint_aligned_free(flogd);
+                flag_aligned_free(flogd);
                 used_sd = 1;
             }
         }
@@ -2587,6 +3414,371 @@ static int flag_trace_norm(nmod_poly_struct *factor, const nmod_poly_struct *pac
     fq_nmod_poly_clear(logarithmic_derivative, ctx);
     return ok;
 }
+
+#if DR_MQ_FLAG_HAVE_SD_FFT
+/* L1-tiled 1-or-2 term frequency-domain broadcast multiply across all (prime u, tile) pairs:
+   fp[u, i] = xa[u, i] * la[u] (+ xb[u, i] * lb[u] when xb && lb_base), for i = 0 .. m - 1. */
+typedef struct {
+    mpn_ctx_struct *R;
+    const double *xa;      /* [np * m * ztrunc], unscaled */
+    const double *la_base; /* [np * l_stride], pre-scaled by 1/N */
+    const double *xb;      /* [np * m * ztrunc], unscaled (or NULL) */
+    const double *lb_base; /* [np * l_stride], pre-scaled by 1/N (or NULL) */
+    double *fp;            /* [np * m * ztrunc], output */
+    slong m, workers;
+    ulong np, ztrunc, l_stride;
+} flag_sd_dual_tile_job;
+
+static void flag_sd_dual_tile_worker(slong worker, void *arg)
+{
+    const flag_sd_dual_tile_job *job = arg;
+    ulong zt = job->ztrunc, ntiles = zt / BLK_SZ;
+    slong total = (slong)(job->np * ntiles);
+    slong m = job->m;
+    int two_terms = (job->xb != NULL && job->lb_base != NULL);
+
+    for (slong task = worker; task < total; task += job->workers) {
+        ulong u = (ulong)task / ntiles;
+        ulong off = ((ulong)task % ntiles) * BLK_SZ;
+        sd_fft_ctx_struct *Q = &job->R->ffts[u];
+        vec8d vn = vec8d_set_d(Q->p), vninv = vec8d_set_d(Q->pinv);
+
+        const double *la = job->la_base + u * job->l_stride + off;
+        const double *xau = job->xa + u * (ulong)m * zt + off;
+        double *fpu = job->fp + u * (ulong)m * zt + off;
+
+        if (!two_terms) {
+            for (slong i = 0; i < m; i++) {
+                const double *xai = xau + (ulong)i * zt;
+                double *fpi = fpu + (ulong)i * zt;
+                for (ulong t = 0; t < BLK_SZ; t += 8)
+                    vec8d_store(fpi + t, vec8d_mulmod(vec8d_load(xai + t),
+                        vec8d_load(la + t), vn, vninv));
+            }
+        } else {
+            const double *lb = job->lb_base + u * job->l_stride + off;
+            const double *xbu = job->xb + u * (ulong)m * zt + off;
+            for (slong i = 0; i < m; i++) {
+                const double *xai = xau + (ulong)i * zt;
+                const double *xbi = xbu + (ulong)i * zt;
+                double *fpi = fpu + (ulong)i * zt;
+                for (ulong t = 0; t < BLK_SZ; t += 8) {
+                    vec8d sum = vec8d_add(
+                        vec8d_mulmod(vec8d_load(xai + t), vec8d_load(la + t), vn, vninv),
+                        vec8d_mulmod(vec8d_load(xbi + t), vec8d_load(lb + t), vn, vninv));
+                    vec8d_store(fpi + t, vec8d_reduce_to_pm1n(sum, vn, vninv));
+                }
+            }
+        }
+    }
+}
+
+typedef struct {
+    ulong *traces; /* [m * precision] */
+    const ulong *fc_ui;
+    const flag_crt_plan_t *crt;
+    const nmod_poly_struct *basis_trace;
+    nmod_t mod;
+    slong m, precision, t_offset, out_w, nblocks, stride;
+    slong chunk_k, chunks_per_cell, workers;
+    ulong np, ztrunc;
+} flag_sd_trace_acc_job;
+
+static void flag_sd_trace_acc_worker(slong worker, void *arg)
+{
+    const flag_sd_trace_acc_job *job = arg;
+    slong stride = job->stride, total_chunks = job->m * job->chunks_per_cell;
+    slong btrace_len = job->basis_trace->length;
+    const ulong *btrace_coeffs = job->basis_trace->coeffs;
+    nmod_t mod = job->mod;
+    dot_params_t params = _nmod_vec_dot_params(btrace_len, mod);
+    ulong np = job->np, zt = job->ztrunc;
+    size_t prime_stride = (size_t)job->m * zt;
+    ulong *block = flint_malloc((size_t)btrace_len * sizeof(ulong));
+
+    for (slong task = worker; task < total_chunks; task += job->workers) {
+        slong cell = task / job->chunks_per_cell;
+        slong k_start = (task % job->chunks_per_cell) * job->chunk_k;
+        slong k_end = FLINT_MIN(job->nblocks, k_start + job->chunk_k);
+        const ulong *cell_base = job->fc_ui + (size_t)cell * zt;
+        ulong *tr_cell = job->traces + (size_t)cell * (size_t)job->precision;
+
+        for (slong k = k_start; k < k_end; k++) {
+            slong off = k * stride;
+            slong avail = FLINT_MIN(stride, job->out_w - off);
+            slong cnt = FLINT_MIN(avail, btrace_len);
+            if (cnt <= 0)
+                continue;
+            if (np == 1) {
+                const ulong *s0 = cell_base + (size_t)off;
+                for (slong w = 0; w < cnt; w++)
+                    block[w] = flag_crt_reconstruct(job->crt, s0 + w, mod);
+            } else {
+                for (slong w = 0; w < cnt; w++) {
+                    ulong r[MPN_CTX_NCRTS] = {0};
+                    size_t pos = (size_t)(off + w);
+                    for (ulong u = 0; u < np; u++)
+                        r[u] = cell_base[u * prime_stride + pos];
+                    block[w] = flag_crt_reconstruct(job->crt, r, mod);
+                }
+            }
+            ulong dot = _nmod_vec_dot(block, btrace_coeffs, cnt, mod, params);
+            if (dot) {
+                slong tidx = job->t_offset + k;
+                tr_cell[tidx] = nmod_add(tr_cell[tidx], dot, mod);
+            }
+        }
+    }
+    flint_free(block);
+}
+
+/* Split-precision trace norm reusing X_lo and *p_fx_hi from flag_evaluate_single_split:
+   - Zero forward FFTs of x[1..m] (reuses X_lo->fx and *p_fx_hi directly!),
+   - Caps all FFTs at N <= 2^20 instead of spilling to N = 2^21 at level 10,
+   - Parallelizes across all threads (no 4-thread cap),
+   - Frees *p_fx_hi before P_hi IFFT and frees X_lo + flogd before P_lo IFFT! */
+static int flag_trace_norm_split(nmod_poly_struct *factor,
+    flag_sd_cached_x0_t *X_lo, double **p_fx_hi, slong max_x_hi,
+    const fq_nmod_poly_t branch, slong level, slong precision, slong full_prec,
+    const fq_nmod_ctx_t ctx)
+{
+    slong degree = fq_nmod_ctx_degree(ctx);
+    ulong prime = fq_nmod_ctx_prime(ctx);
+    if (degree <= 1 || branch->length == 0 || fq_nmod_is_zero(branch->coeffs, ctx)) {
+        if (*p_fx_hi) {
+            flag_aligned_free(*p_fx_hi);
+            *p_fx_hi = NULL;
+        }
+        flag_sd_cached_x0_clear(X_lo);
+        return 0;
+    }
+
+    slong stride = 2 * degree - 1;
+    fq_nmod_poly_t logarithmic_derivative, term;
+    fq_nmod_poly_init(logarithmic_derivative, ctx);
+    fq_nmod_poly_init(term, ctx);
+    fq_nmod_poly_derivative(term, branch, ctx);
+    flag_div_series_packed(logarithmic_derivative, term, branch, precision, ctx);
+    fq_nmod_poly_clear(term, ctx);
+
+    nmod_poly_t basis_trace;
+    nmod_poly_init(basis_trace, prime);
+    flag_basis_traces(basis_trace, fq_nmod_ctx_modulus(ctx), stride);
+
+    int ok = 1;
+    if (prime >= (ulong)precision) {
+        nmod_poly_t trace, integral;
+        nmod_poly_init(trace, prime);
+        nmod_poly_init(integral, prime);
+        flag_trace_series(trace, logarithmic_derivative, basis_trace, precision - 1);
+        nmod_poly_integral(integral, trace);
+        nmod_poly_exp_series(factor, integral, precision);
+
+        fmpz_t initial_norm;
+        fmpz_init(initial_norm);
+        fq_nmod_norm(initial_norm, branch->coeffs, ctx);
+        nmod_poly_scalar_mul_nmod(factor, factor, fmpz_get_ui(initial_norm));
+        fmpz_clear(initial_norm);
+        nmod_poly_clear(integral);
+        nmod_poly_clear(trace);
+    } else {
+        fq_nmod_poly_t b0, norm, shifted;
+        nmod_poly_t ap, bp;
+        fq_nmod_poly_init(b0, ctx);
+        fq_nmod_poly_init(norm, ctx);
+        fq_nmod_poly_init(shifted, ctx);
+        nmod_poly_init(ap, prime);
+        nmod_poly_init(bp, prime);
+
+        fq_nmod_poly_set(b0, branch, ctx);
+        fq_nmod_poly_truncate(b0, precision, ctx);
+        flag_orbit_norm_single(norm, shifted, b0, degree, precision, stride, ap, bp, ctx);
+        nmod_poly_zero(factor);
+        for (slong k = 0; k < norm->length; k++) {
+            const fq_nmod_struct *entry = norm->coeffs + k;
+            if (entry->length > 1) {
+                ok = 0;
+                break;
+            }
+            nmod_poly_set_coeff_ui(factor, k, nmod_poly_get_coeff_ui(entry, 0));
+        }
+
+        nmod_poly_clear(bp);
+        nmod_poly_clear(ap);
+        fq_nmod_poly_clear(shifted, ctx);
+        fq_nmod_poly_clear(norm, ctx);
+        fq_nmod_poly_clear(b0, ctx);
+    }
+
+    if (ok && level > 1) {
+        slong m = level - 1;
+        slong K = (full_prec + 1) / 2;
+        slong hi_prec = precision - K;
+
+        nmod_poly_struct logd_p[2];
+        nmod_poly_init(&logd_p[0], prime);
+        nmod_poly_init(&logd_p[1], prime);
+        flag_pack_series_slice(&logd_p[0], logarithmic_derivative, stride, 0,
+            FLINT_MIN(K, precision));
+        if (hi_prec > 0)
+            flag_pack_series_slice(&logd_p[1], logarithmic_derivative, stride, K, precision);
+        fq_nmod_poly_clear(logarithmic_derivative, ctx);
+
+        slong len_l0 = logd_p[0].length, len_l1 = logd_p[1].length;
+        slong max_l = FLINT_MAX(len_l0, len_l1);
+        if (max_l <= 0 || basis_trace->length <= 0) {
+            nmod_poly_clear(&logd_p[0]);
+            nmod_poly_clear(&logd_p[1]);
+            if (*p_fx_hi) {
+                flag_aligned_free(*p_fx_hi);
+                *p_fx_hi = NULL;
+            }
+            flag_sd_cached_x0_clear(X_lo);
+            for (slong i = 1; i <= m; i++)
+                nmod_poly_zero(factor + i);
+            nmod_poly_clear(basis_trace);
+            return ok;
+        }
+
+        slong nl = (len_l1 > 0) ? 2 : 1;
+        ulong ltrunc = n_round_up((ulong)max_l, BLK_SZ);
+        ulong np = X_lo->np, ztrunc = X_lo->ztrunc, L = X_lo->L, N = X_lo->N;
+        mpn_ctx_struct *R = X_lo->R;
+        flag_crt_plan_t crt = X_lo->crt;
+        slong max_t = flag_num_threads();
+
+        double *flogd = flag_aligned_alloc(np * (ulong)nl * ztrunc * sizeof(double));
+        slong wl = (N >= 1024) ? FLINT_MIN((slong)np * nl, max_t) : 1;
+        flag_sd_fft_all_job jl = {
+            R, logd_p, flogd, nl, max_l, wl, np, L, N, ltrunc, ztrunc, prime, 1
+        };
+        flag_parallel_run(flag_sd_fft_all_worker, &jl, wl);
+        nmod_poly_clear(&logd_p[0]);
+        nmod_poly_clear(&logd_p[1]);
+
+        ulong *traces = flint_calloc((size_t)m * (size_t)precision, sizeof(ulong));
+        slong wt = FLINT_MIN((slong)(np * (ztrunc / BLK_SZ)), max_t);
+        slong wi = (N >= 1024) ? FLINT_MIN((slong)np * m, max_t) : 1;
+        ulong l_stride = (ulong)nl * ztrunc;
+
+        /* 1. High cross-terms P_hi = x_lo * logd_hi + x_hi * logd_lo -> traces[K .. precision-1]
+              Overwrite *p_fx_hi IN-PLACE (zero 144-MiB `fp` allocation)! */
+        slong plen_hi1 = (X_lo->max_x > 0 && len_l1 > 0) ? (X_lo->max_x + len_l1 - 1) : 0;
+        slong plen_hi2 = (*p_fx_hi && max_x_hi > 0 && len_l0 > 0) ? (max_x_hi + len_l0 - 1) : 0;
+        slong plen_hi = FLINT_MAX(plen_hi1, plen_hi2);
+        slong out_w_hi = (hi_prec > 0) ?
+            FLINT_MIN(hi_prec * stride, FLINT_MIN((slong)ztrunc, plen_hi)) : 0;
+
+        if (out_w_hi > 0) {
+            double *fp_hi = *p_fx_hi ? *p_fx_hi :
+                flag_aligned_alloc(np * (ulong)m * ztrunc * sizeof(double));
+            const double *xa = NULL, *la = NULL, *xb = NULL, *lb = NULL;
+            if (plen_hi1 > 0 && plen_hi2 > 0) {
+                xa = X_lo->fx;
+                la = flogd + ztrunc;
+                xb = *p_fx_hi;
+                lb = flogd;
+            } else if (plen_hi1 > 0) {
+                xa = X_lo->fx;
+                la = flogd + ztrunc;
+            } else {
+                xa = *p_fx_hi;
+                la = flogd;
+            }
+            flag_sd_dual_tile_job jth = {
+                R, xa, la, xb, lb, fp_hi, m, wt, np, ztrunc, l_stride
+            };
+            flag_parallel_run(flag_sd_dual_tile_worker, &jth, wt);
+            *p_fx_hi = NULL;
+
+            flag_sd_ifft_all_job jih = {R, fp_hi, m, 0, out_w_hi, wi, np, L, N, ztrunc};
+            flag_parallel_run(flag_sd_ifft_all_worker, &jih, wi);
+
+            slong nblocks_hi = FLINT_MIN(hi_prec, (out_w_hi + stride - 1) / stride);
+            if (nblocks_hi > 0) {
+                slong chunk_k = FLINT_MAX(8, (m * nblocks_hi + 4 * max_t - 1) / (4 * max_t));
+                slong chunks_per_cell = (nblocks_hi + chunk_k - 1) / chunk_k;
+                slong total_chunks = m * chunks_per_cell;
+                slong grain_u = FLINT_MAX((slong)1, (m * out_w_hi) >> 13);
+                slong wu = (m * out_w_hi >= 8192) ?
+                    FLINT_MIN(total_chunks, FLINT_MIN(grain_u, max_t)) : 1;
+                flag_sd_trace_acc_job jah = {
+                    traces, (const ulong *)fp_hi, &crt, basis_trace, factor->mod,
+                    m, precision, K, out_w_hi, nblocks_hi, stride,
+                    chunk_k, chunks_per_cell, wu, np, ztrunc
+                };
+                flag_parallel_run(flag_sd_trace_acc_worker, &jah, wu);
+            }
+            flag_aligned_free(fp_hi);
+        } else if (*p_fx_hi) {
+            flag_aligned_free(*p_fx_hi);
+            *p_fx_hi = NULL;
+        }
+
+        /* 2. Low product P_lo = x_lo * logd_lo -> traces[0 .. precision-1]
+              Overwrite X_lo->fx IN-PLACE, freeing flogd before P_lo IFFT! */
+        slong plen_lo = (X_lo->max_x > 0 && len_l0 > 0) ? (X_lo->max_x + len_l0 - 1) : 0;
+        slong out_w_lo = FLINT_MIN(precision * stride, FLINT_MIN((slong)ztrunc, plen_lo));
+
+        if (out_w_lo > 0) {
+            double *fp_lo = X_lo->fx;
+            X_lo->fx = NULL;
+            X_lo->active = 0;
+            flag_sd_dual_tile_job jtl = {
+                R, fp_lo, flogd, NULL, NULL, fp_lo, m, wt, np, ztrunc, l_stride
+            };
+            flag_parallel_run(flag_sd_dual_tile_worker, &jtl, wt);
+            flag_aligned_free(flogd);
+
+            flag_sd_ifft_all_job jil = {R, fp_lo, m, 0, out_w_lo, wi, np, L, N, ztrunc};
+            flag_parallel_run(flag_sd_ifft_all_worker, &jil, wi);
+
+            slong nblocks_lo = FLINT_MIN(precision, (out_w_lo + stride - 1) / stride);
+            if (nblocks_lo > 0) {
+                slong chunk_k = FLINT_MAX(8, (m * nblocks_lo + 4 * max_t - 1) / (4 * max_t));
+                slong chunks_per_cell = (nblocks_lo + chunk_k - 1) / chunk_k;
+                slong total_chunks = m * chunks_per_cell;
+                slong grain_u = FLINT_MAX((slong)1, (m * out_w_lo) >> 13);
+                slong wu = (m * out_w_lo >= 8192) ?
+                    FLINT_MIN(total_chunks, FLINT_MIN(grain_u, max_t)) : 1;
+                flag_sd_trace_acc_job jal = {
+                    traces, (const ulong *)fp_lo, &crt, basis_trace, factor->mod,
+                    m, precision, 0, out_w_lo, nblocks_lo, stride,
+                    chunk_k, chunks_per_cell, wu, np, ztrunc
+                };
+                flag_parallel_run(flag_sd_trace_acc_worker, &jal, wu);
+            }
+            flag_aligned_free(fp_lo);
+        } else {
+            flag_aligned_free(flogd);
+            flag_sd_cached_x0_clear(X_lo);
+        }
+
+        nmod_poly_t trace_poly;
+        nmod_poly_init2(trace_poly, prime, precision);
+        for (slong i = 0; i < m; i++) {
+            memcpy(trace_poly->coeffs, traces + (size_t)i * (size_t)precision,
+                (size_t)precision * sizeof(ulong));
+            _nmod_poly_set_length(trace_poly, precision);
+            _nmod_poly_normalise(trace_poly);
+            nmod_poly_mullow(factor + i + 1, factor, trace_poly, precision);
+            nmod_poly_neg(factor + i + 1, factor + i + 1);
+        }
+        nmod_poly_clear(trace_poly);
+        flint_free(traces);
+    } else {
+        fq_nmod_poly_clear(logarithmic_derivative, ctx);
+        if (*p_fx_hi) {
+            flag_aligned_free(*p_fx_hi);
+            *p_fx_hi = NULL;
+        }
+        flag_sd_cached_x0_clear(X_lo);
+    }
+
+    nmod_poly_clear(basis_trace);
+    return ok;
+}
+#endif
 
 typedef struct {
     fq_nmod_poly_struct *result;
@@ -2650,14 +3842,27 @@ static void flag_orbit_norm(fq_nmod_poly_struct *norm, fq_nmod_poly_struct *shif
     }
 }
 
+#include "mq_flag_ntt2d.h"
+
 /* Compute an orbit's local factors[0..level-1] without mutating shared projection. */
 static int flag_compute_orbit_factors(nmod_poly_struct *factors,
     const ulong *coefficients, slong n, const nmod_poly_struct *coordinates,
     const nmod_poly_t modulus, slong level, slong precision)
 {
     fq_nmod_ctx_t ctx;
-    fq_nmod_t coefficient;
     fq_nmod_ctx_init_modulus(ctx, modulus, "z");
+
+#if DR_MQ_FLAG_HAVE_NTT2D
+    if (flag_ntt2d_eligible(modulus->mod.n, level - 1,
+            fq_nmod_ctx_degree(ctx), precision + 1)) {
+        int ok_ntt = flag_compute_orbit_factors_ntt2d(factors, coefficients, n,
+            coordinates, modulus, level, precision, ctx);
+        fq_nmod_ctx_clear(ctx);
+        return ok_ntt;
+    }
+#endif
+
+    fq_nmod_t coefficient;
     fq_nmod_init(coefficient, ctx);
     fq_nmod_poly_struct *x = flag_series_init(level + 1, ctx);
     fq_nmod_poly_struct *branch = flag_series_init(level, ctx);
@@ -2665,7 +3870,6 @@ static int flag_compute_orbit_factors(nmod_poly_struct *factors,
     for (slong i = 0; i <= level; i++)
         nmod_poly_init(packed_x + i, modulus->mod.n);
 
-    slong stride = 2 * fq_nmod_ctx_degree(ctx) - 1;
     fq_nmod_poly_one(x, ctx);
     fq_nmod_poly_gen(x + level, ctx);
     for (slong i = 0; i < level - 1; i++) {
@@ -2675,18 +3879,44 @@ static int flag_compute_orbit_factors(nmod_poly_struct *factors,
 
     int ok = flag_lift(x, packed_x, coefficients, n, level, precision + 1, ctx);
     if (ok) {
-        for (slong i = 1; i < level; i++)
-            flag_pack_series(packed_x + i, x + i, stride, precision + 1);
-        flag_evaluate_single(branch, coefficients, n, level - 1, x, packed_x,
-            level, 0, precision + 1, ctx);
+#if DR_MQ_FLAG_HAVE_SD_FFT
+        flag_sd_cached_x0_t saved_x_lo;
+        flag_sd_cached_x0_init(&saved_x_lo);
+        double *fx_hi = NULL;
+        slong max_x_hi = 0;
+        int did_split = flag_evaluate_single_split(branch, &saved_x_lo, &fx_hi,
+            &max_x_hi, &x, &packed_x, level, coefficients, n, level - 1,
+            precision + 1, ctx);
+        if (!did_split)
+#endif
+        {
+            flag_evaluate_single(branch, coefficients, n, level - 1, x, packed_x,
+                level, 0, precision + 1, ctx);
+        }
         int can_trace = (fq_nmod_ctx_degree(ctx) > 1 && branch->length > 0 &&
                          !fq_nmod_is_zero(branch->coeffs, ctx));
         if (can_trace) {
-            /* Free `x` (~40 MiB at n=10) before allocating trace-norm FFT scratch! */
-            flag_series_clear(x, level + 1, ctx);
-            x = NULL;
-            ok = flag_trace_norm(factors, packed_x, branch, level, precision, ctx);
+            if (x) {
+                flag_series_clear(x, level + 1, ctx);
+                x = NULL;
+            }
+#if DR_MQ_FLAG_HAVE_SD_FFT
+            if (did_split) {
+                ok = flag_trace_norm_split(factors, &saved_x_lo, &fx_hi, max_x_hi,
+                    branch, level, precision, precision + 1, ctx);
+            } else
+#endif
+            {
+                ok = flag_trace_norm(factors, packed_x, branch, level, precision, ctx);
+            }
         } else {
+#if DR_MQ_FLAG_HAVE_SD_FFT
+            if (fx_hi) {
+                flag_aligned_free(fx_hi);
+                fx_hi = NULL;
+            }
+            flag_sd_cached_x0_clear(&saved_x_lo);
+#endif
             fq_nmod_poly_t derivative;
             fq_nmod_poly_init(derivative, ctx);
             fq_nmod_poly_derivative(derivative, branch, ctx);
@@ -2721,11 +3951,18 @@ static int flag_compute_orbit_factors(nmod_poly_struct *factors,
             }
             fq_nmod_poly_clear(derivative, ctx);
         }
+#if DR_MQ_FLAG_HAVE_SD_FFT
+        if (fx_hi)
+            flag_aligned_free(fx_hi);
+        flag_sd_cached_x0_clear(&saved_x_lo);
+#endif
     }
 
-    for (slong i = 0; i <= level; i++)
-        nmod_poly_clear(packed_x + i);
-    flint_free(packed_x);
+    if (packed_x) {
+        for (slong i = 0; i <= level; i++)
+            nmod_poly_clear(packed_x + i);
+        flint_free(packed_x);
+    }
     flag_series_clear(branch, level, ctx);
     if (x)
         flag_series_clear(x, level + 1, ctx);
@@ -2758,7 +3995,7 @@ typedef struct {
     slong n, level, precision;
 } flag_orbit_batch_job;
 
-/* Run multiple small/medium orbits concurrently (one thread per orbit, zero inner
+/* Run multiple small orbits concurrently (one thread per orbit, zero inner
    thread-pool barriers, L1/L2 cache local), scheduled longest-first dynamically! */
 static void flag_orbit_batch_worker(slong idx, void *arg)
 {
@@ -2771,6 +4008,44 @@ static void flag_orbit_batch_worker(slong idx, void *arg)
         job->coordinates, job->orbits_p + orb, job->level, job->precision);
     flag_tls_serial = 0;
     flint_reset_num_workers(prev);
+}
+
+typedef struct {
+    nmod_poly_struct *batch_factors;
+    int *ok_flags;
+    const slong *batch_idx;
+    const slong *team_slots; /* indices k in [0, nbatch) assigned to this team */
+    slong team_count;
+    slong team_threads;
+    const nmod_poly_struct *orbits_p;
+    const ulong *coefficients;
+    const nmod_poly_struct *coordinates;
+    slong n, level, precision;
+} flag_orbit_team_arg;
+
+/* Nested thread-team worker: runs its assigned LPT bin of medium/small orbits using
+   its proportional sub-worker allowance granted via thread_pool_wake / flint_set_num_workers! */
+static void flag_orbit_team_worker(void *varg)
+{
+    const flag_orbit_team_arg *arg = varg;
+    for (slong s = 0; s < arg->team_count; s++) {
+        slong k = arg->team_slots[s];
+        slong orb = arg->batch_idx[k];
+        slong deg = nmod_poly_degree(arg->orbits_p + orb);
+        int serial = (arg->team_threads <= 1 || deg * arg->precision < 10000);
+        int prev = 0;
+        if (serial) {
+            prev = flint_set_num_workers(0);
+            flag_tls_serial = 1;
+        }
+        arg->ok_flags[orb] = flag_compute_orbit_factors(
+            arg->batch_factors + k * arg->level, arg->coefficients, arg->n,
+            arg->coordinates, arg->orbits_p + orb, arg->level, arg->precision);
+        if (serial) {
+            flag_tls_serial = 0;
+            flint_reset_num_workers(prev);
+        }
+    }
 }
 
 static int flag_extend_level_orbits(nmod_poly_struct *projection,
@@ -2800,26 +4075,28 @@ static int flag_extend_level_orbits(nmod_poly_struct *projection,
         return ok;
     }
 
-    /* Partition orbits: bound per-worker batched orbit packed size `half_deg * precision`
-       to O(1) (~33K words: deg <= 64 at n=9, deg <= 32 at n=10, deg <= 16 at n=11)
-       so concurrent multi-orbit workers stay L2-local and never multiply RAM at large n! */
-    slong half_deg = FLINT_MAX(8, FLINT_MIN((precision - 1) / 8, 33000 / precision));
+    /* Partition orbits:
+       1. Giant orbits (> team_deg_cap, e.g. deg > 117 at n=10, deg > 170 at n=9) run
+          FIRST one-by-one across all cores, setting a clean memory watermark and
+          releasing all buffers back into the reusable pool.
+       2. Medium & small orbits (<= team_deg_cap) run concurrently via true nested
+          FLINT thread teams proportional to each team's LPT degree load! */
+    slong team_deg_cap = FLINT_MAX(16, FLINT_MIN((precision - 1) / 3, 120000 / precision));
     slong *batch_idx = flint_malloc(num * sizeof(slong));
     slong *large_idx = flint_malloc(num * sizeof(slong));
     slong nbatch = 0, nlarge = 0;
     for (slong i = 0; i < num; i++) {
-        if (nmod_poly_degree(orbits->p + i) <= half_deg)
+        if (nmod_poly_degree(orbits->p + i) <= team_deg_cap)
             batch_idx[nbatch++] = i;
         else
             large_idx[nlarge++] = i;
     }
     if (nbatch < 2) {
-        /* Not enough small orbits to batch; run all serially with full inner threads. */
         for (slong k = 0; k < nbatch; k++)
             large_idx[nlarge++] = batch_idx[k];
         nbatch = 0;
     } else {
-        /* Sort batch_idx descending by orbit degree for optimal dynamic scheduling. */
+        /* Sort batch_idx descending by orbit degree for LPT bin-packing. */
         slong batch_deg_sum = 0;
         for (slong a = 0; a < nbatch; a++) {
             for (slong b = a + 1; b < nbatch; b++) {
@@ -2832,13 +4109,12 @@ static int flag_extend_level_orbits(nmod_poly_struct *projection,
             }
             batch_deg_sum += nmod_poly_degree(orbits->p + batch_idx[a]);
         }
-        /* Promote any dominating medium orbit (e.g. {64, 3, 2, 1}) out of the 1-thread
-           batch so it runs with full multi-core intra-orbit SIMD instead of starving cores. */
+        /* Only promote a single dominator when remaining orbits are tiny (< 1/3). */
         slong head = 0;
         while (nbatch - head >= 2) {
             slong top_deg = nmod_poly_degree(orbits->p + batch_idx[head]);
             slong rem_deg = batch_deg_sum - top_deg;
-            if (top_deg >= 16 && top_deg > rem_deg) {
+            if (top_deg >= 32 && top_deg > 3 * rem_deg) {
                 large_idx[nlarge++] = batch_idx[head++];
                 batch_deg_sum = rem_deg;
             } else {
@@ -2855,64 +4131,150 @@ static int flag_extend_level_orbits(nmod_poly_struct *projection,
         }
     }
 
-    int *ok_flags = flint_malloc(num * sizeof(int));
-    for (slong i = 0; i < num; i++)
-        ok_flags[i] = 1;
-
-    nmod_poly_struct *batch_factors = NULL;
-    slong *orb_to_batch = flint_malloc(num * sizeof(slong));
-    for (slong i = 0; i < num; i++)
-        orb_to_batch[i] = -1;
-
-    if (nbatch >= 2) {
-        batch_factors = flint_malloc(nbatch * level * sizeof(*batch_factors));
-        for (slong k = 0; k < nbatch * level; k++)
-            nmod_poly_init(batch_factors + k, prime);
-        for (slong k = 0; k < nbatch; k++)
-            orb_to_batch[batch_idx[k]] = k;
-
-        int workers = (int)FLINT_MIN(nbatch, max_t);
-        flag_orbit_batch_job bjob = {
-            batch_factors, ok_flags, batch_idx, orbits->p,
-            coefficients, coordinates, n, level, precision
-        };
-        flint_parallel_do(flag_orbit_batch_worker, &bjob, nbatch, workers,
-            FLINT_PARALLEL_DYNAMIC);
-    }
-
     int ok = 1;
-    for (slong i = 0; i < num; i++)
-        ok &= ok_flags[i];
-
     nmod_poly_struct *single_factors = flint_malloc(level * sizeof(*single_factors));
     for (slong j = 0; j < level; j++)
         nmod_poly_init(single_factors + j, prime);
 
-    for (slong i = 0; i < num && ok; i++) {
-        slong bslot = orb_to_batch[i];
-        if (bslot >= 0) {
-            flag_accumulate_factors(projection, batch_factors + bslot * level,
-                level, precision);
-        } else {
-            for (slong j = 0; j < level; j++)
-                nmod_poly_zero(single_factors + j);
-            ok = flag_compute_orbit_factors(single_factors, coefficients, n,
-                coordinates, orbits->p + i, level, precision);
-            if (ok)
-                flag_accumulate_factors(projection, single_factors, level, precision);
-        }
+    /* 1. Run giant orbits FIRST across all threads! */
+    for (slong k = 0; k < nlarge && ok; k++) {
+        slong orb = large_idx[k];
+        for (slong j = 0; j < level; j++)
+            nmod_poly_zero(single_factors + j);
+        ok = flag_compute_orbit_factors(single_factors, coefficients, n,
+            coordinates, orbits->p + orb, level, precision);
+        if (ok)
+            flag_accumulate_factors(projection, single_factors, level, precision);
     }
 
     for (slong j = 0; j < level; j++)
         nmod_poly_clear(single_factors + j);
     flint_free(single_factors);
-    if (batch_factors) {
+
+    /* 2. Run medium/small orbits concurrently (after giant orbit memory is freed)! */
+    if (ok && nbatch >= 2) {
+        int *ok_flags = flint_malloc(num * sizeof(int));
+        for (slong i = 0; i < num; i++)
+            ok_flags[i] = 1;
+
+        nmod_poly_struct *batch_factors = flint_malloc(nbatch * level * sizeof(*batch_factors));
+        for (slong k = 0; k < nbatch * level; k++)
+            nmod_poly_init(batch_factors + k, prime);
+
+        slong nmed = 0;
+        for (slong k = 0; k < nbatch; k++)
+            if (nmod_poly_degree(orbits->p + batch_idx[k]) * precision >= 10000)
+                nmed++;
+
+        int ran_teams = 0;
+        if (nmed >= 1 && max_t >= 4 && global_thread_pool_initialized) {
+            slong max_teams = FLINT_MAX(2, max_t / 2);
+            slong want_teams = FLINT_MAX(2, nmed + ((nbatch > nmed) ? 1 : 0));
+            slong nteams = FLINT_MIN(nbatch, FLINT_MIN(want_teams, max_teams));
+            thread_pool_handle *handles = NULL;
+            slong got = flint_request_threads(&handles, nteams - 1);
+            if (got >= 1) {
+                nteams = 1 + got;
+                slong *team_deg = flint_calloc(nteams, sizeof(slong));
+                slong *team_max_deg = flint_calloc(nteams, sizeof(slong));
+                slong *team_cnt = flint_calloc(nteams, sizeof(slong));
+                slong *team_threads = flint_malloc(nteams * sizeof(slong));
+                slong *slots_buf = flint_malloc(nteams * nbatch * sizeof(slong));
+                flag_orbit_team_arg *targs = flint_malloc(nteams * sizeof(*targs));
+
+                /* LPT greedy assignment of descending orbits to least-loaded team */
+                for (slong k = 0; k < nbatch; k++) {
+                    slong best_c = 0;
+                    for (slong c = 1; c < nteams; c++)
+                        if (team_deg[c] < team_deg[best_c])
+                            best_c = c;
+                    slong d = nmod_poly_degree(orbits->p + batch_idx[k]);
+                    slots_buf[best_c * nbatch + team_cnt[best_c]++] = k;
+                    team_deg[best_c] += d;
+                    if (d > team_max_deg[best_c])
+                        team_max_deg[best_c] = d;
+                }
+
+                /* Proportional D'Hondt allocation of max_t threads across teams */
+                for (slong c = 0; c < nteams; c++)
+                    team_threads[c] = 1;
+                slong rem_t = max_t - nteams;
+                while (rem_t > 0) {
+                    slong best_c = -1;
+                    for (slong c = 0; c < nteams; c++) {
+                        if (team_max_deg[c] * precision < 10000)
+                            continue;
+                        if (best_c < 0 ||
+                            team_deg[c] * team_threads[best_c] >
+                            team_deg[best_c] * team_threads[c])
+                            best_c = c;
+                    }
+                    if (best_c < 0)
+                        best_c = 0;
+                    team_threads[best_c]++;
+                    rem_t--;
+                }
+
+                for (slong c = 0; c < nteams; c++) {
+                    targs[c].batch_factors = batch_factors;
+                    targs[c].ok_flags = ok_flags;
+                    targs[c].batch_idx = batch_idx;
+                    targs[c].team_slots = slots_buf + c * nbatch;
+                    targs[c].team_count = team_cnt[c];
+                    targs[c].team_threads = team_threads[c];
+                    targs[c].orbits_p = orbits->p;
+                    targs[c].coefficients = coefficients;
+                    targs[c].coordinates = coordinates;
+                    targs[c].n = n;
+                    targs[c].level = level;
+                    targs[c].precision = precision;
+                }
+
+                for (slong c = 1; c < nteams; c++) {
+                    thread_pool_wake(global_thread_pool, handles[c - 1],
+                        (int)(team_threads[c] - 1), flag_orbit_team_worker, &targs[c]);
+                }
+                int prev0 = flint_set_num_workers((int)(team_threads[0] - 1));
+                flag_orbit_team_worker(&targs[0]);
+                flint_reset_num_workers(prev0);
+
+                for (slong c = 1; c < nteams; c++)
+                    thread_pool_wait(global_thread_pool, handles[c - 1]);
+                flint_give_back_threads(handles, got);
+
+                flint_free(targs);
+                flint_free(slots_buf);
+                flint_free(team_threads);
+                flint_free(team_cnt);
+                flint_free(team_max_deg);
+                flint_free(team_deg);
+                ran_teams = 1;
+            } else {
+                flint_give_back_threads(handles, got);
+            }
+        }
+
+        if (!ran_teams) {
+            int workers = (int)FLINT_MIN(nbatch, max_t);
+            flag_orbit_batch_job bjob = {
+                batch_factors, ok_flags, batch_idx, orbits->p,
+                coefficients, coordinates, n, level, precision
+            };
+            flint_parallel_do(flag_orbit_batch_worker, &bjob, nbatch, workers,
+                FLINT_PARALLEL_DYNAMIC);
+        }
+
+        for (slong k = 0; k < nbatch; k++)
+            ok &= ok_flags[batch_idx[k]];
+        for (slong k = 0; k < nbatch && ok; k++)
+            flag_accumulate_factors(projection, batch_factors + k * level, level, precision);
+
         for (slong k = 0; k < nbatch * level; k++)
             nmod_poly_clear(batch_factors + k);
         flint_free(batch_factors);
+        flint_free(ok_flags);
     }
-    flint_free(orb_to_batch);
-    flint_free(ok_flags);
+
     flint_free(large_idx);
     flint_free(batch_idx);
     return ok;
@@ -3085,10 +4447,13 @@ typedef int (*flag_root_accept_fn)(ulong *out_root, const ulong *y_cand, void *c
 
 /* Execute a single flag level `level` (1 <= level <= n).
    For level < n, returns DR_MQ_FLAG_FOUND when next_orbits & next_coords are ready.
-   For level == n, enumerates all F_p linear factors of P_n(t) and invokes accept_cb. */
+   For level == n, enumerates all F_p linear factors of P_n(t) and invokes accept_cb.
+   When strict_top == 0 (adaptive mode), level == n accepts degree drops (points at
+   projective infinity) and multiple factors elsewhere in P_n(t), testing all simple
+   F_p-roots directly and only triggering NONREGULAR if P_n == 0 or an F_p-root is singular. */
 static dr_mq_flag_status flag_run_level(
     ulong *out_root,
-    slong level, slong n, slong orbit_budget,
+    slong level, slong n, slong orbit_budget, int strict_top,
     const ulong *coefficients,
     const nmod_poly_factor_t prev_orbits,
     const nmod_poly_struct *prev_coords,
@@ -3108,12 +4473,16 @@ static dr_mq_flag_status flag_run_level(
     if (!flag_extend_level_orbits(projection, coefficients, n, prev_coords,
             prev_orbits, level, degree + 1))
         return DR_MQ_FLAG_INTERNAL_ERROR;
-    if (nmod_poly_degree(projection) != degree)
-        return DR_MQ_FLAG_NONREGULAR;
 
-    nmod_poly_derivative(inv_deriv, projection);
-    if (!nmod_poly_invmod(inv_deriv, inv_deriv, projection))
+    if (level < n || strict_top) {
+        if (nmod_poly_degree(projection) != degree)
+            return DR_MQ_FLAG_NONREGULAR;
+        nmod_poly_derivative(inv_deriv, projection);
+        if (!nmod_poly_invmod(inv_deriv, inv_deriv, projection))
+            return DR_MQ_FLAG_NONREGULAR;
+    } else if (nmod_poly_is_zero(projection)) {
         return DR_MQ_FLAG_NONREGULAR;
+    }
 
     slong scale = WORD(1) << (n - level);
     slong limit = orbit_budget > degree / scale ? degree : orbit_budget * scale;
@@ -3135,26 +4504,35 @@ static dr_mq_flag_status flag_run_level(
         return DR_MQ_FLAG_NO_ROOT;
 
     nmod_poly_derivative(inv_deriv, projection);
+    int saw_singular_root = 0;
     for (slong r = 0; r < next_orbits->num; r++) {
         ulong last = nmod_neg(nmod_poly_get_coeff_ui(next_orbits->p + r, 0), mod);
         ulong dval = nmod_poly_evaluate_nmod(inv_deriv, last);
-        if (!dval)
-            return DR_MQ_FLAG_INTERNAL_ERROR;
+        if (!dval) {
+            if (strict_top)
+                return DR_MQ_FLAG_INTERNAL_ERROR;
+            saw_singular_root = 1;
+            continue;
+        }
         ulong neg_inv_d = nmod_neg(nmod_inv(dval, mod), mod);
         for (slong i = 1; i < n; i++) {
             ulong pval = nmod_poly_evaluate_nmod(projection + i, last);
             y_cand[i - 1] = nmod_mul(pval, neg_inv_d, mod);
         }
         y_cand[n - 1] = last;
-        if (!flag_eval_dense_all_zero(coefficients, n, y_cand, mod))
-            return DR_MQ_FLAG_INTERNAL_ERROR;
+        if (!flag_eval_dense_all_zero(coefficients, n, y_cand, mod)) {
+            if (strict_top)
+                return DR_MQ_FLAG_INTERNAL_ERROR;
+            saw_singular_root = 1;
+            continue;
+        }
         int acc = accept_cb(out_root, y_cand, cb_ctx);
         if (acc < 0)
             return DR_MQ_FLAG_INTERNAL_ERROR;
         if (acc > 0)
             return DR_MQ_FLAG_FOUND;
     }
-    return DR_MQ_FLAG_NO_ROOT;
+    return saw_singular_root ? DR_MQ_FLAG_NONREGULAR : DR_MQ_FLAG_NO_ROOT;
 }
 
 static int flag_sample_independent_vec(ulong *out, ulong *basis_flat,
@@ -3310,7 +4688,7 @@ static dr_mq_flag_status flag_search_incremental_level(flag_inc_state_t *S, slon
         S->heavy_evals++;
 
         dr_mq_flag_status st = flag_run_level(
-            S->out_root, n, n, S->orbit_budget, S->work_coeff,
+            S->out_root, n, n, S->orbit_budget, 0, S->work_coeff,
             &S->orbits[n - 1], S->coords + (n - 1) * n,
             &S->orbits[n], S->coords + n * n,
             S->projection, S->inv_deriv, S->y_cand, S->mod,
@@ -3341,7 +4719,7 @@ static dr_mq_flag_status flag_search_incremental_level(flag_inc_state_t *S, slon
         flag_inc_update_level(S, level);
 
         dr_mq_flag_status st = flag_run_level(
-            S->out_root, level, n, S->orbit_budget, S->work_coeff,
+            S->out_root, level, n, S->orbit_budget, 0, S->work_coeff,
             &S->orbits[level - 1], S->coords + (level - 1) * n,
             &S->orbits[level], S->coords + level * n,
             S->projection, S->inv_deriv, S->y_cand, S->mod,
@@ -3413,17 +4791,22 @@ static dr_mq_flag_status flag_solve_dense_adaptive(
         nmod_poly_init(projection + i, prime);
 
     dr_mq_flag_status status = DR_MQ_FLAG_NONREGULAR;
+    int try_saw_orbit_limit = 0;
     if (try_identity) {
+        int strict_top = (max_retries <= 0);
         status = DR_MQ_FLAG_FOUND;
         for (slong level = 1; level <= n; level++) {
-            status = flag_run_level(out_root, level, n, orbit_budget, orig_coeff,
-                &orbits[level - 1], coords + (level - 1) * n,
+            status = flag_run_level(out_root, level, n, orbit_budget, strict_top,
+                orig_coeff, &orbits[level - 1], coords + (level - 1) * n,
                 &orbits[level], coords + level * n,
                 projection, inv_deriv, y_cand, mod, accept_cb, cb_ctx);
             if (level < n && status != DR_MQ_FLAG_FOUND)
                 break;
         }
-        if (status != DR_MQ_FLAG_NONREGULAR || max_retries <= 0 || n <= 1)
+        if (status == DR_MQ_FLAG_ORBIT_LIMIT)
+            try_saw_orbit_limit = 1;
+        if ((status != DR_MQ_FLAG_NONREGULAR && status != DR_MQ_FLAG_ORBIT_LIMIT) ||
+            max_retries <= 0 || n <= 1)
             goto done;
     } else if (max_retries <= 0 || n <= 1) {
         goto done;
@@ -3451,7 +4834,7 @@ static dr_mq_flag_status flag_solve_dense_adaptive(
         S.heavy_evals = 0;
         S.max_heavy = max_retries;
         S.n1_evals = 0;
-        S.saw_orbit_limit = 0;
+        S.saw_orbit_limit = try_saw_orbit_limit;
         S.user_accept = accept_cb;
         S.user_cb_ctx = cb_ctx;
 
@@ -3913,6 +5296,12 @@ dr_mq_flag_status dr_mq_flag_find_root_adaptive(ulong *root,
 
     flint_rand_clear(rng);
     flint_free(coefficients);
+#if DR_MQ_FLAG_HAVE_NTT2D
+    flag_ntt2d_plan_clear();
+#endif
+#if DR_MQ_FLAG_HAVE_SD_FFT || (FLINT_BITS == 64)
+    flag_memory_pools_clear();
+#endif
     return status;
 }
 
