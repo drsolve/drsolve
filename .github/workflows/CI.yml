@@ -45,7 +45,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ env.INSTALL_PREFIX }}
-          key: linux-flint-3.6-static-${{ runner.arch }}-v2
+          key: linux-flint-3.6-static-${{ runner.arch }}-x86_64v3-v3
 
       - name: Build FLINT 3.6.0 (static)
         if: steps.linux-flint-cache.outputs.cache-hit != 'true'
@@ -55,7 +55,7 @@ jobs:
           ./bootstrap.sh
           EXTRA_FLINT_FLAGS=()
           if [ "$(uname -m)" = "x86_64" ]; then
-            EXTRA_FLINT_FLAGS+=(--enable-avx2)
+            EXTRA_FLINT_FLAGS+=(--build=x86_64v3-pc-linux-gnu --host=x86_64v3-pc-linux-gnu)
           fi
           ./configure \
             --prefix="$INSTALL_PREFIX" \
@@ -70,15 +70,30 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ${{ env.INSTALL_PREFIX }}
-          key: linux-flint-3.6-static-${{ runner.arch }}-v2
-          
-      - name: Configure (CMake, static)
+          key: linux-flint-3.6-static-${{ runner.arch }}-x86_64v3-v3
+
+      - name: Configure (CMake, full static)
         run: |
+          GMP_A=$(gcc -print-file-name=libgmp.a)
+          MPFR_A=$(gcc -print-file-name=libmpfr.a)
+          GOMP_A=$(gcc -print-file-name=libgomp.a)
+          MARCH_OPTS=()
+          if [ "$(uname -m)" = "x86_64" ]; then
+            MARCH_OPTS+=(-DDRSOLVE_MARCH=x86-64-v3)
+          fi
           cmake -B build \
             -DCMAKE_BUILD_TYPE=Release \
             -DDRSOLVE_STATIC=ON \
-            -DFLINT_ROOT="$INSTALL_PREFIX" \
-            -DPML_ROOT="$INSTALL_PREFIX"
+            -DDRSOLVE_BUILD_ATTACK=OFF \
+            -DCMAKE_EXE_LINKER_FLAGS=-static \
+            -DOpenMP_C_LIB_NAMES=gomp \
+            -DOpenMP_gomp_LIBRARY="$GOMP_A" \
+            -DCMAKE_DISABLE_FIND_PACKAGE_FLINT=ON \
+            -DFLINT_INCLUDE_DIR="$INSTALL_PREFIX/include" \
+            -DFLINT_LIBRARY="$INSTALL_PREFIX/lib/libflint.a" \
+            -DGMP_LIBRARY="$GMP_A" \
+            -DMPFR_LIBRARY="$MPFR_A" \
+            "${MARCH_OPTS[@]}"
 
       - name: Build
         run: cmake --build build -j$(nproc)
@@ -88,13 +103,14 @@ jobs:
 
       - name: Verify static linkage
         run: |
-          echo "=== ldd build/drsolve ==="
-          ldd ./build/drsolve || true
-          if ldd ./build/drsolve 2>/dev/null | grep -E 'libflint|libpml'; then
-            echo "ERROR: binary dynamically linked against FLINT or PML"
+          echo "=== readelf -d build/drsolve ==="
+          readelf -d ./build/drsolve > dependencies.txt
+          cat dependencies.txt
+          if grep -F '(NEEDED)' dependencies.txt; then
+            echo "ERROR: binary has dynamic library dependencies"
             exit 1
           fi
-          echo "OK: FLINT and PML are statically linked"
+          echo "OK: drsolve is fully statically linked"
 
       - name: Prepare release artifact
         run: |

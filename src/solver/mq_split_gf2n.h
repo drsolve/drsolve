@@ -8,10 +8,28 @@
  * accelerated with VPCLMULQDQ / PCLMULQDQ carryless polynomial arithmetic.
  */
 
-#if defined(__VPCLMULQDQ__) && defined(__PCLMUL__) && defined(__AVX512F__)
+#if defined(__PCLMUL__) && defined(__AVX512F__) && defined(__AVX512DQ__)
 #define SPLIT_HAVE_VPCLMUL 1
 #define SPLIT_HAVE_PCLMUL  1
 #include <immintrin.h>
+#if !defined(__VPCLMULQDQ__)
+/* Pre-IceLake AVX-512 (Skylake-SP / Cascade Lake) compatibility shim:
+ * emulate 512-bit VPCLMULQDQ via 4x 128-bit PCLMULQDQ so the full 512-bit
+ * bit-sliced kernels and 32-wide AVX-512BW vpshufb Cantor AFFT16 stay active. */
+#undef _mm512_clmulepi64_epi128
+#define _mm512_clmulepi64_epi128(a, b, imm) __extension__ ({ \
+    __m512i _cl_a = (a), _cl_b = (b); \
+    __m128i _cl_r0 = _mm_clmulepi64_si128(_mm512_castsi512_si128(_cl_a), _mm512_castsi512_si128(_cl_b), (imm)); \
+    __m128i _cl_r1 = _mm_clmulepi64_si128(_mm512_extracti32x4_epi32(_cl_a, 1), _mm512_extracti32x4_epi32(_cl_b, 1), (imm)); \
+    __m128i _cl_r2 = _mm_clmulepi64_si128(_mm512_extracti32x4_epi32(_cl_a, 2), _mm512_extracti32x4_epi32(_cl_b, 2), (imm)); \
+    __m128i _cl_r3 = _mm_clmulepi64_si128(_mm512_extracti32x4_epi32(_cl_a, 3), _mm512_extracti32x4_epi32(_cl_b, 3), (imm)); \
+    __m512i _cl_out = _mm512_castsi128_si512(_cl_r0); \
+    _cl_out = _mm512_inserti32x4(_cl_out, _cl_r1, 1); \
+    _cl_out = _mm512_inserti32x4(_cl_out, _cl_r2, 2); \
+    _cl_out = _mm512_inserti32x4(_cl_out, _cl_r3, 3); \
+    _cl_out; \
+})
+#endif
 #elif defined(__PCLMUL__) && defined(__SSE4_1__)
 #define SPLIT_HAVE_VPCLMUL 0
 #define SPLIT_HAVE_PCLMUL  1
@@ -3173,69 +3191,44 @@ FLINT_FORCE_INLINE uint16_t *split_pmbasis_push_u16(split_pmbasis_arena_t *ar, s
     return flint_malloc(elems * sizeof(uint16_t));
 }
 
+FLINT_FORCE_INLINE __m512i split_zmm_shl1_byte(__m512i v)
+{
+    __m512i prev128 = _mm512_alignr_epi32(v, _mm512_setzero_si512(), 12);
+    return _mm512_or_si512(_mm512_bslli_epi128(v, 1), _mm512_bsrli_epi128(prev128, 15));
+}
+
+/* Fast ZMM in-place residual-update PM-Basis leaf for len <= 63:
+ * maintains R(t) = M(t) * G(t) mod t^{len} in single 64-byte ZMM vectors per entry,
+ * reading discrepancies in O(1) with ZERO dot-product multiplications or horizontal reductions! */
 static void split_gf2n_pmbasis_base_gfni(uint8_t *M_out, slong m_cap,
     slong *d_shift, const uint8_t *G, slong g_stride,
     slong len, int K, int only_col0, split_pmbasis_arena_t *ar)
 {
     int nrows = K + 1;
     size_t u8_save = ar ? ar->u8_top : 0;
-    int h_m = 0, h_g = 0;
-    slong m_row_stride = (len < 32) ? 32 : 128;
-    slong g_row_stride = (len < 32) ? 64 : 128;
-    uint8_t *M_loc = split_pmbasis_push_u8(ar, (size_t)(nrows * nrows * m_row_stride), 1, &h_m);
-    uint8_t *G_rev = split_pmbasis_push_u8(ar, (size_t)(nrows * K * g_row_stride), 1, &h_g);
-    slong loc_deg[33];
-    memset(loc_deg, 0, sizeof(loc_deg));
+    int h_m = 0, h_r = 0;
+    uint8_t *M_raw = split_pmbasis_push_u8(ar, (size_t)(nrows * nrows) * 64U + 64U, 1, &h_m);
+    uint8_t *R_raw = split_pmbasis_push_u8(ar, (size_t)(nrows * K) * 64U + 64U, 1, &h_r);
+    __m512i *M_vec = (__m512i *)(((uintptr_t)M_raw + 63U) & ~(uintptr_t)63U);
+    __m512i *R_vec = (__m512i *)(((uintptr_t)R_raw + 63U) & ~(uintptr_t)63U);
+    uint64_t m_nz[33];
+    memset(m_nz, 0, sizeof(m_nz));
 
-    for (int i = 0; i < nrows; i++)
-        M_loc[(i * nrows + i) * m_row_stride + 0] = 1;
-    for (int r = 0; r < nrows; r++) {
+    for (int i = 0; i < nrows; i++) {
+        ((uint8_t *)&M_vec[i * nrows + i])[0] = 1U;
+        m_nz[i] = 1ULL << i;
         for (int s = 0; s < K; s++) {
-            const uint8_t *gs = G + (size_t)(r * K + s) * (size_t)g_stride;
-            uint8_t *gd = G_rev + (r * K + s) * g_row_stride;
-            for (slong t = 0; t < len; t++)
-                gd[len - 1 - t] = gs[t];
+            const uint8_t *gs = G + (size_t)(i * K + s) * (size_t)g_stride;
+            memcpy(&R_vec[i * K + s], gs, (size_t)len);
         }
     }
 
     for (slong d = 0; d < len; d++) {
-        slong off = len - 1 - d;
         uint8_t res[33][32];
-        if (m_row_stride == 32) {
-            for (int i = 0; i < nrows; i++) {
-                for (int s = 0; s < K; s++) {
-                    __m256i acc = _mm256_setzero_si256();
-                    for (int r = 0; r < nrows; r++) {
-                        __m256i vm = _mm256_loadu_si256((const __m256i *)(M_loc + (i * nrows + r) * 32));
-                        __m256i vg = _mm256_loadu_si256((const __m256i *)(G_rev + (r * K + s) * 64 + off));
-                        acc = _mm256_xor_si256(acc, _mm256_gf2p8mul_epi8(vm, vg));
-                    }
-                    __m128i x128 = _mm_xor_si128(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1));
-                    uint64_t x64 = (uint64_t)_mm_cvtsi128_si64(x128) ^ (uint64_t)_mm_extract_epi64(x128, 1);
-                    x64 ^= x64 >> 32;
-                    x64 ^= x64 >> 16;
-                    x64 ^= x64 >> 8;
-                    res[i][s] = (uint8_t)x64;
-                }
-            }
-        } else {
-            for (int i = 0; i < nrows; i++) {
-                for (int s = 0; s < K; s++) {
-                    __m512i acc = _mm512_setzero_si512();
-                    for (int r = 0; r < nrows; r++) {
-                        __m512i vm = _mm512_loadu_si512(M_loc + (i * nrows + r) * 128);
-                        __m512i vg = _mm512_loadu_si512(G_rev + (r * K + s) * 128 + off);
-                        acc = _mm512_xor_si512(acc, _mm512_gf2p8mul_epi8(vm, vg));
-                    }
-                    __m256i x256 = _mm256_xor_si256(_mm512_castsi512_si256(acc), _mm512_extracti64x4_epi64(acc, 1));
-                    __m128i x128 = _mm_xor_si128(_mm256_castsi256_si128(x256), _mm256_extracti128_si256(x256, 1));
-                    uint64_t x64 = (uint64_t)_mm_cvtsi128_si64(x128) ^ (uint64_t)_mm_extract_epi64(x128, 1);
-                    x64 ^= x64 >> 32;
-                    x64 ^= x64 >> 16;
-                    x64 ^= x64 >> 8;
-                    res[i][s] = (uint8_t)x64;
-                }
-            }
+        for (int i = 0; i < nrows; i++) {
+            const __m512i *ri = R_vec + i * K;
+            for (int s = 0; s < K; s++)
+                res[i][s] = ((const uint8_t *)&ri[s])[d];
         }
 
         int piv_used[33];
@@ -3253,59 +3246,65 @@ static void split_gf2n_pmbasis_base_gfni(uint8_t *M_out, slong m_cap,
                 continue;
             piv_used[p] = 1;
             uint8_t inv_p = split_gf28_gfni_inv_tbl(res[p][s]);
+            uint64_t p_mask = m_nz[p];
+            const __m512i *mp_row = M_vec + p * nrows;
+            const __m512i *rp_row = R_vec + p * K;
+
             for (int i = 0; i < nrows; i++) {
                 if (piv_used[i] || res[i][s] == 0)
                     continue;
                 uint8_t c = split_gf28_gfni_mul_tbl(res[i][s], inv_p);
-                if (m_row_stride == 32) {
-                    __m256i vc = _mm256_set1_epi8((char)c);
-                    for (int r = 0; r < nrows; r++) {
-                        uint8_t *mi = M_loc + (i * nrows + r) * 32;
-                        const uint8_t *mp = M_loc + (p * nrows + r) * 32;
-                        _mm256_storeu_si256((__m256i *)mi, _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)mi),
-                            _mm256_gf2p8mul_epi8(_mm256_loadu_si256((const __m256i *)mp), vc)));
-                    }
-                } else {
-                    __m512i vc = _mm512_set1_epi8((char)c);
-                    for (int r = 0; r < nrows; r++) {
-                        uint8_t *mi = M_loc + (i * nrows + r) * 128;
-                        const uint8_t *mp = M_loc + (p * nrows + r) * 128;
-                        _mm512_storeu_si512(mi, _mm512_xor_si512(_mm512_loadu_si512(mi),
-                            _mm512_gf2p8mul_epi8(_mm512_loadu_si512(mp), vc)));
-                    }
-                }
-                if (loc_deg[p] > loc_deg[i])
-                    loc_deg[i] = loc_deg[p];
+                __m512i vc = _mm512_set1_epi8((char)c);
+
+                __m512i *ri_row = R_vec + i * K;
+                for (int s2 = 0; s2 < K; s2++)
+                    ri_row[s2] = _mm512_xor_si512(ri_row[s2], _mm512_gf2p8mul_epi8(rp_row[s2], vc));
                 for (int s2 = s; s2 < K; s2++)
                     res[i][s2] ^= split_gf28_gfni_mul_tbl(c, res[p][s2]);
+
+                __m512i *mi_row = M_vec + i * nrows;
+                uint64_t nz_rem = p_mask;
+                while (nz_rem) {
+                    int r = __builtin_ctzll(nz_rem);
+                    nz_rem &= nz_rem - 1ULL;
+                    mi_row[r] = _mm512_xor_si512(mi_row[r], _mm512_gf2p8mul_epi8(mp_row[r], vc));
+                }
+                m_nz[i] |= p_mask;
             }
         }
 
         for (int p = 0; p < nrows; p++) {
             if (piv_used[p]) {
-                slong ldp = loc_deg[p];
-                for (int r = 0; r < nrows; r++) {
-                    uint8_t *mp = M_loc + (p * nrows + r) * m_row_stride;
-                    memmove(mp + 1, mp, (size_t)(ldp + 1));
-                    mp[0] = 0;
+                __m512i *mp_row = M_vec + p * nrows;
+                uint64_t nz_rem = m_nz[p];
+                while (nz_rem) {
+                    int r = __builtin_ctzll(nz_rem);
+                    nz_rem &= nz_rem - 1ULL;
+                    mp_row[r] = split_zmm_shl1_byte(mp_row[r]);
                 }
-                loc_deg[p] = ldp + 1;
+                if (d + 1 < len) {
+                    __m512i *rp_row = R_vec + p * K;
+                    for (int s = 0; s < K; s++)
+                        rp_row[s] = split_zmm_shl1_byte(rp_row[s]);
+                }
                 d_shift[p]++;
             }
         }
     }
 
     int c_lim = only_col0 ? 1 : nrows;
+    slong copy_len = FLINT_MIN(m_cap, len + 1);
     for (int i = 0; i < nrows; i++) {
         for (int c = 0; c < c_lim; c++) {
             uint8_t *dst = M_out + (size_t)(i * nrows + c) * (size_t)m_cap;
             memset(dst, 0, (size_t)m_cap);
-            memcpy(dst, M_loc + (i * nrows + c) * m_row_stride, (size_t)(len + 1));
+            if (m_nz[i] & (1ULL << c))
+                memcpy(dst, &M_vec[i * nrows + c], (size_t)copy_len);
         }
     }
 
-    if (h_g) flint_free(G_rev);
-    if (h_m) flint_free(M_loc);
+    if (h_r) flint_free(R_raw);
+    if (h_m) flint_free(M_raw);
     if (ar) ar->u8_top = u8_save;
 }
 
@@ -3322,6 +3321,8 @@ static void split_gf2n_u8_to_u16_pad(uint16_t *dst, const uint8_t *src, slong le
         memset(dst + len, 0, (size_t)(L - len) * sizeof(uint16_t));
 }
 
+#define SPLIT_SEG_AFFT16_MAX_M 131072 /* M <= 4 segments of S = 32768 (L = 65536) */
+
 FLINT_FORCE_INLINE void split_gf2n_seg_params(slong m,
     slong *S_out, slong *L_out, int *r_out, slong *M_out)
 {
@@ -3332,8 +3333,10 @@ FLINT_FORCE_INLINE void split_gf2n_seg_params(slong m,
         r = 13; /* L = 8192 (16 KiB, L1d-resident), S = 4096 */
     } else if (m <= 32768) {
         r = 14; /* L = 16384 (32 KiB), S = 8192 */
-    } else {
+    } else if (m <= 65536) {
         r = 15; /* L = 32768 (64 KiB), S = 16384 for m <= 65536 (M <= 4) */
+    } else {
+        r = 16; /* L = 65536 (128 KiB, L2-resident), S = 32768 for m <= 131072 (M <= 4) */
     }
     slong L = (slong)1 << r;
     slong S = L >> 1;
@@ -3345,7 +3348,7 @@ FLINT_FORCE_INLINE void split_gf2n_seg_params(slong m,
 
 FLINT_FORCE_INLINE size_t split_gf2n_mullow_gfni8_scratch_u16(slong m)
 {
-    if (m > SPLIT_AFFT16_MAX_LEN) {
+    if (m > SPLIT_SEG_AFFT16_MAX_M) {
         int r32 = split_afft16_log2_ceil32((size_t)(2 * m));
         return (size_t)4 * ((size_t)1 << r32);
     }
@@ -3356,12 +3359,12 @@ FLINT_FORCE_INLINE size_t split_gf2n_mullow_gfni8_scratch_u16(slong m)
 }
 
 /* Truncated product (a * b) mod t^m over E <= F_{2^8}^{GFNI} subset F_{2^{16}} subset F_{2^{32}}.
- * Uses L1d/L2 segmented AFFT16 for m <= 65536, and 1-shot AFFT32 over F_{2^{32}} for m > 65536.
+ * Uses L1d/L2 segmented AFFT16 for m <= 131072, and 1-shot AFFT32 over F_{2^{32}} for m > 131072.
  * Safe for dst == a or dst == b. */
 static void split_gf2n_mullow_seg_gfni8(uint8_t *dst,
     const uint8_t *a, const uint8_t *b, slong m, uint16_t *scratch)
 {
-    if (m > SPLIT_AFFT16_MAX_LEN) {
+    if (m > SPLIT_SEG_AFFT16_MAX_M) {
         split_afft32_global_init();
         int r32 = split_afft16_log2_ceil32((size_t)(2 * m));
         size_t L32 = (size_t)1 << r32;
@@ -3508,14 +3511,10 @@ static void split_gf2n_pmbasis_step_afft32_gfni(
 
     uint16_t *M_lo_lo = flint_malloc((size_t)(2 * nn) * L * sizeof(uint16_t));
     uint16_t *M_lo_hi = M_lo_lo + (size_t)nn * L;
-    uint16_t *G0_lo   = flint_malloc((size_t)(8 * nk) * L * sizeof(uint16_t));
+    uint16_t *G0_lo   = flint_malloc((size_t)(4 * nk) * L * sizeof(uint16_t));
     uint16_t *G0_hi   = G0_lo + (size_t)nk * L;
     uint16_t *G1_lo   = G0_hi + (size_t)nk * L;
     uint16_t *G1_hi   = G1_lo + (size_t)nk * L;
-    uint16_t *P0_lo   = G1_hi + (size_t)nk * L;
-    uint16_t *P0_hi   = P0_lo + (size_t)nk * L;
-    uint16_t *P1_lo   = P0_hi + (size_t)nk * L;
-    uint16_t *P1_hi   = P1_lo + (size_t)nk * L;
 
 #ifdef _OPENMP
     #pragma omp parallel for schedule(static) num_threads(nt_use) if (nt_use > 1)
@@ -3529,8 +3528,6 @@ static void split_gf2n_pmbasis_step_afft32_gfni(
         else
             split_afft32_fwd_from_gf216(dl, dh, r32);
     }
-    if (h_mlo) flint_free(M_lo);
-    if (ar) ar->u8_top = u8_save;
 
 #ifdef _OPENMP
     #pragma omp parallel for schedule(static) num_threads(nt_use) if (nt_use > 1)
@@ -3554,6 +3551,16 @@ static void split_gf2n_pmbasis_step_afft32_gfni(
         const __m512i z = _mm512_setzero_si512();
         const __m512i vmu_kA = _mm512_set1_epi16((short)g_split_afft32.mu_kA);
         const __m512i vmu_kB = _mm512_set1_epi16((short)g_split_afft32.mu_kB);
+        __m512i g0l_b[33][32], g0h_b[33][32], g1l_b[33][32], g1h_b[33][32];
+        for (int r = 0; r < nrows; r++) {
+            for (int s = 0; s < K; s++) {
+                size_t goff = (size_t)(r * K + s) * L + blk * 32;
+                g0l_b[r][s] = _mm512_loadu_si512(G0_lo + goff);
+                g0h_b[r][s] = _mm512_loadu_si512(G0_hi + goff);
+                g1l_b[r][s] = _mm512_loadu_si512(G1_lo + goff);
+                g1h_b[r][s] = _mm512_loadu_si512(G1_hi + goff);
+            }
+        }
         for (int i = 0; i < nrows; i++) {
             __m512i m0e[33], m0o[33], m1e[33], m1o[33], m01e[33], m01o[33];
             for (int r = 0; r < nrows; r++) {
@@ -3565,23 +3572,24 @@ static void split_gf2n_pmbasis_step_afft32_gfni(
                 __m512i a0e = z, a0o = z, a1e = z, a1o = z, a01e = z, a01o = z;
                 __m512i b0e = z, b0o = z, b1e = z, b1o = z, b01e = z, b01o = z;
                 for (int r = 0; r < nrows; r++) {
-                    size_t goff = (size_t)(r * K + s) * L + blk * 32;
                     split_gf232_clmul_acc(&a0e, &a0o, &a1e, &a1o, &a01e, &a01o,
                         m0e[r], m0o[r], m1e[r], m1o[r], m01e[r], m01o[r],
-                        _mm512_loadu_si512(G0_lo + goff), _mm512_loadu_si512(G0_hi + goff));
+                        g0l_b[r][s], g0h_b[r][s]);
                     split_gf232_clmul_acc(&b0e, &b0o, &b1e, &b1o, &b01e, &b01o,
                         m0e[r], m0o[r], m1e[r], m1o[r], m01e[r], m01o[r],
-                        _mm512_loadu_si512(G1_lo + goff), _mm512_loadu_si512(G1_hi + goff));
+                        g1l_b[r][s], g1h_b[r][s]);
                 }
                 __m512i p0l, p0h, p1l, p1h;
                 split_gf232_reduce(a0e, a0o, a1e, a1o, a01e, a01o, vmu_kA, vmu_kB, &p0l, &p0h);
                 split_gf232_reduce(b0e, b0o, b1e, b1o, b01e, b01o, vmu_kA, vmu_kB, &p1l, &p1h);
                 size_t poff = (size_t)(i * K + s) * L + blk * 32;
-                _mm512_storeu_si512(P0_lo + poff, p0l); _mm512_storeu_si512(P0_hi + poff, p0h);
-                _mm512_storeu_si512(P1_lo + poff, p1l); _mm512_storeu_si512(P1_hi + poff, p1h);
+                _mm512_storeu_si512(G0_lo + poff, p0l); _mm512_storeu_si512(G0_hi + poff, p0h);
+                _mm512_storeu_si512(G1_lo + poff, p1l); _mm512_storeu_si512(G1_hi + poff, p1h);
             }
         }
     }
+    /* Free M_lo_lo BEFORE recursing so outer and inner AFFT32 buffers never stack in peak RSS! */
+    flint_free(M_lo_lo);
 
     int h_ghi = 0, h_mhi = 0;
     uint8_t *G_hi = split_pmbasis_push_u8(ar, (size_t)nk * (size_t)w, 0, &h_ghi);
@@ -3589,8 +3597,8 @@ static void split_gf2n_pmbasis_step_afft32_gfni(
     #pragma omp parallel for schedule(static) num_threads(nt_use) if (nt_use > 1)
 #endif
     for (slong idx = 0; idx < nk; idx++) {
-        uint16_t *p0l = P0_lo + (size_t)idx * L, *p0h = P0_hi + (size_t)idx * L;
-        uint16_t *p1l = P1_lo + (size_t)idx * L, *p1h = P1_hi + (size_t)idx * L;
+        uint16_t *p0l = G0_lo + (size_t)idx * L, *p0h = G0_hi + (size_t)idx * L;
+        uint16_t *p1l = G1_lo + (size_t)idx * L, *p1h = G1_hi + (size_t)idx * L;
         split_afft32_inv_to_gf216(p0l, p0h, r32);
         split_afft32_inv_to_gf216(p1l, p1h, r32);
         uint8_t *gh = G_hi + (size_t)idx * (size_t)w;
@@ -3604,12 +3612,30 @@ static void split_gf2n_pmbasis_step_afft32_gfni(
     }
     flint_free(G0_lo);
 
+    size_t u8_after_mlo = ar ? ar->u8_top : 0;
     uint8_t *M_hi = split_pmbasis_push_u8(ar, (size_t)nn * (size_t)hi_cap, 1, &h_mhi);
     rec_fn(M_hi, hi_cap, d_shift, G_hi, w, w, K, 0, nthreads, ar);
     if (h_ghi) flint_free(G_hi);
 
     int c_lim = only_col0 ? 1 : nrows;
     slong nc_out = (slong)nrows * (slong)c_lim;
+    M_lo_lo = flint_malloc((size_t)(2 * nc_out) * L * sizeof(uint16_t));
+    M_lo_hi = M_lo_lo + (size_t)nc_out * L;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) num_threads(nt_use) if (nt_use > 1)
+#endif
+    for (slong idx = 0; idx < nc_out; idx++) {
+        int r = (int)(idx / c_lim);
+        int c = (int)(idx % c_lim);
+        uint16_t *dl = M_lo_lo + (size_t)idx * L, *dh = M_lo_hi + (size_t)idx * L;
+        split_gf2n_u8_to_u16_pad(dl, M_lo + (size_t)(r * nrows + c) * (size_t)lo_cap, lo_cap, (slong)L);
+        if ((size_t)lo_cap <= (L >> 1))
+            split_afft32_fwd_halfzero_from_gf216(dl, dh, r32);
+        else
+            split_afft32_fwd_from_gf216(dl, dh, r32);
+    }
+    if (h_mlo) flint_free(M_lo);
+
     uint16_t *M_hi_lo  = flint_malloc((size_t)(2 * (nn + nc_out)) * L * sizeof(uint16_t));
     uint16_t *M_hi_hi  = M_hi_lo + (size_t)nn * L;
     uint16_t *M_out_lo = M_hi_hi + (size_t)nn * L;
@@ -3627,6 +3653,7 @@ static void split_gf2n_pmbasis_step_afft32_gfni(
             split_afft32_fwd_from_gf216(dl, dh, r32);
     }
     if (h_mhi) flint_free(M_hi);
+    (void)u8_after_mlo;
     if (ar) ar->u8_top = u8_save;
 
 #ifdef _OPENMP
@@ -3646,7 +3673,7 @@ static void split_gf2n_pmbasis_step_afft32_gfni(
             for (int c = 0; c < c_lim; c++) {
                 __m512i a0e = z, a0o = z, a1e = z, a1o = z, a01e = z, a01o = z;
                 for (int r = 0; r < nrows; r++) {
-                    size_t loff = (size_t)(r * nrows + c) * L + blk * 32;
+                    size_t loff = (size_t)(r * c_lim + c) * L + blk * 32;
                     split_gf232_clmul_acc(&a0e, &a0o, &a1e, &a1o, &a01e, &a01o,
                         m0e[r], m0o[r], m1e[r], m1o[r], m01e[r], m01o[r],
                         _mm512_loadu_si512(M_lo_lo + loff), _mm512_loadu_si512(M_lo_hi + loff));
@@ -3685,7 +3712,7 @@ static void split_gf2n_pmbasis_rec_gfni(uint8_t *M_out, slong m_cap,
     slong *d_shift, const uint8_t *G, slong g_stride,
     slong len, int K, int only_col0, int nthreads, split_pmbasis_arena_t *ar)
 {
-    if (len <= 24) {
+    if (len <= 63) {
         split_gf2n_pmbasis_base_gfni(M_out, m_cap, d_shift, G, g_stride, len, K, only_col0, ar);
         return;
     }
@@ -3714,7 +3741,7 @@ static void split_gf2n_pmbasis_rec_gfni(uint8_t *M_out, slong m_cap,
     int r_fft = split_afft16_log2_ceil32((size_t)(len + 1));
     slong L = (slong)1 << r_fft;
     slong nblks = L >> 5;
-    int nt_use = (L >= 512 && nthreads > 1) ? nthreads : 1;
+    int nt_use = (L >= 128 && nthreads > 1) ? nthreads : 1;
 
     int h_mlohat = 0;
     uint16_t *M_lo_hat = split_pmbasis_push_u16(ar, (size_t)nn * (size_t)L, &h_mlohat);
@@ -4165,8 +4192,9 @@ static int split_gf2n_recover_denominator_mbasis(const split_gf2n_ctx_t *F,
 static const slong split_frob16_j_off[SPLIT_FROB16_J_LEVELS + 1] = {
     0, 64, 192, 448, 960, 1984, 4032
 };
+/* 2-slice X_afft_cache (A0_hat, A1_hat): 2 * L per level, halving RAM & build FFTs! */
 static const slong split_frob16_x_off[SPLIT_FROB16_X_LEVELS + 1] = {
-    0, 8192, 24576, 57344, 122880, 253952, 516096
+    0, 4096, 12288, 28672, 61440, 126976, 258048
 };
 static const size_t split_frob16_x32_off[SPLIT_FROB16_X32_LEVELS + 1] = {
     0, 1048576U, 3145728U
@@ -4178,10 +4206,15 @@ typedef struct {
     slong num_off;
     slong m_prec;
     split_gf2n_ctx_t F;
+    int is_frob4;
     uint8_t lam8;
     uint8_t lam1_8;
     uint8_t nu8;
+    uint8_t c1_8;
     uint16_t zeta16;
+    uint16_t theta16;
+    uint8_t row_lam8[64];
+    uint8_t row_lam1_8[64];
     uint8_t *gC8;     /* [n] */
     uint8_t *gL8;     /* [n * n] */
     uint8_t *gQ8;     /* [n * num_q] */
@@ -4189,8 +4222,8 @@ typedef struct {
     uint8_t *gM8;     /* [n * n * n] */
 } split_gf2n_frob16_hom_t;
 
-static void split_gf2n_frob16_hom_init(split_gf2n_frob16_hom_t *H,
-    const split_gf2n_qsys_t *sq, slong m_prec)
+static void split_gf2n_frob16_hom_init_ex(split_gf2n_frob16_hom_t *H,
+    const split_gf2n_qsys_t *sq, slong m_prec, int is_frob4, uint8_t c1_8, uint16_t theta16)
 {
     slong n = sq->n;
     slong num_q = sq->num_q;
@@ -4202,10 +4235,15 @@ static void split_gf2n_frob16_hom_init(split_gf2n_frob16_hom_t *H,
     H->num_off = num_off;
     H->m_prec = m_prec;
     H->F = *F;
+    H->is_frob4 = is_frob4;
     H->lam8 = (uint8_t)F->afft_embed_scalar[2];
     H->lam1_8 = (uint8_t)F->afft_embed_scalar[3];
     H->nu8 = F->frob_nu8;
+    H->c1_8 = c1_8;
     H->zeta16 = F->frob_zeta16;
+    H->theta16 = theta16;
+    memset(H->row_lam8, 0, sizeof(H->row_lam8));
+    memset(H->row_lam1_8, 0, sizeof(H->row_lam1_8));
 
     H->gC8 = flint_malloc((size_t)n);
     H->gL8 = flint_malloc((size_t)(n * n));
@@ -4221,9 +4259,19 @@ static void split_gf2n_frob16_hom_init(split_gf2n_frob16_hom_t *H,
         H->gQ8[idx] = (uint8_t)F->afft_embed_scalar[sq->Q[idx]];
 
     for (slong i = 0; i < n - 1; i++) {
-        H->gQ8[i * num_q + (i * (i + 1)) / 2 + i] ^= 1U;
-        H->gQ8[i * num_q + ((i + 1) * (i + 2)) / 2 + i] ^= H->lam1_8;
-        H->gQ8[i * num_q + ((i + 1) * (i + 2)) / 2 + (i + 1)] ^= H->lam8;
+        if (is_frob4 && i == n - 2) {
+            H->row_lam8[i] = 0;
+            H->row_lam1_8[i] = 1U;
+            H->gQ8[i * num_q + (i * (i + 1)) / 2 + i] ^= 1U;
+            H->gQ8[i * num_q + ((i + 1) * (i + 2)) / 2 + i] ^= 1U;
+            H->gL8[i * n + (i + 1)] ^= c1_8;
+        } else {
+            H->row_lam8[i] = H->lam8;
+            H->row_lam1_8[i] = H->lam1_8;
+            H->gQ8[i * num_q + (i * (i + 1)) / 2 + i] ^= 1U;
+            H->gQ8[i * num_q + ((i + 1) * (i + 2)) / 2 + i] ^= H->lam1_8;
+            H->gQ8[i * num_q + ((i + 1) * (i + 2)) / 2 + (i + 1)] ^= H->lam8;
+        }
     }
     H->gQ8[(n - 1) * num_q + ((n - 1) * n) / 2 + (n - 1)] ^= 1U;
     H->gL8[(n - 1) * n + (n - 1)] ^= 1U;
@@ -4240,6 +4288,12 @@ static void split_gf2n_frob16_hom_init(split_gf2n_frob16_hom_t *H,
             }
         }
     }
+}
+
+static void split_gf2n_frob16_hom_init(split_gf2n_frob16_hom_t *H,
+    const split_gf2n_qsys_t *sq, slong m_prec)
+{
+    split_gf2n_frob16_hom_init_ex(H, sq, m_prec, 0, 0, 0);
 }
 
 static void split_gf2n_frob16_hom_clear(split_gf2n_frob16_hom_t *H)
@@ -4273,6 +4327,8 @@ typedef struct {
     uint16_t *X32_afft_cache; /* [n * split_frob16_x32_off[x32_max_lvl]] */
     uint16_t *afft_buf;
     size_t afft_buf_cap;
+    uint8_t *u8_scratch;
+    size_t u8_scratch_cap;
     __m512i *vec_work; /* dynamic zmm scratch for arbitrary n */
 } split_gf2n_frob16_ws_t;
 
@@ -4348,6 +4404,10 @@ static void split_gf2n_frob16_ws_init(split_gf2n_frob16_ws_t *W,
     W->afft_buf_cap = (cap_lift > cap_pair) ? cap_lift : cap_pair;
     W->afft_buf = flint_malloc(W->afft_buf_cap * sizeof(uint16_t));
 
+    slong m_str = (m + 127) & ~(slong)127;
+    W->u8_scratch_cap = (size_t)(6 * m_str + 256);
+    W->u8_scratch = flint_malloc(W->u8_scratch_cap);
+
     size_t vw_cnt = (size_t)(24 * n + 4 * H->num_q + 4 * H->num_off + 32);
     W->vec_work = flint_aligned_alloc(64, vw_cnt * sizeof(__m512i));
 }
@@ -4366,6 +4426,7 @@ static void split_gf2n_frob16_ws_clear(split_gf2n_frob16_ws_t *W)
     if (W->X_afft_cache) flint_free(W->X_afft_cache);
     if (W->X32_afft_cache) flint_free(W->X32_afft_cache);
     flint_free(W->afft_buf);
+    flint_free(W->u8_scratch);
     flint_aligned_free(W->vec_work);
 }
 
@@ -4550,7 +4611,7 @@ static void split_gf2n_frob16_cdq(const split_gf2n_frob16_hom_t *H,
             uint16_t acc = 0;
             for (slong s = 0; s < h; s++)
                 acc ^= split_gf216_mul_tbl(Xip1[h - s], di[s]) ^ split_gf216_mul_tbl(Xi[h - s], dip1[s]);
-            W->rhs[i * w_total + l + h] ^= split_gf216_mul_u8_tbl(acc, H->lam1_8);
+            W->rhs[i * w_total + l + h] ^= split_gf216_mul_u8_tbl(acc, H->row_lam1_8[i]);
         }
         split_gf2n_frob16_cdq(H, W, w_total, l + h, 1);
         return;
@@ -4585,19 +4646,21 @@ static void split_gf2n_frob16_cdq(const split_gf2n_frob16_hom_t *H,
                 const uint16_t *j_lo_b = lvl_base + (size_t)((blk * 2 + 0) * (n * n) * 32);
                 const uint16_t *j_hi_b = lvl_base + (size_t)((blk * 2 + 1) * (n * n) * 32);
                 slong i = 0;
-                for (; i + 2 <= n; i += 2) {
+                for (; i + 4 <= n; i += 4) {
                     __m512i le0_0 = zero, le1_0 = zero, he0_0 = zero, he1_0 = zero;
                     __m512i le0_1 = zero, le1_1 = zero, he0_1 = zero, he1_1 = zero;
-                    const uint16_t *jlo0 = j_lo_b + (i + 0) * n * 32;
-                    const uint16_t *jhi0 = j_hi_b + (i + 0) * n * 32;
-                    const uint16_t *jlo1 = j_lo_b + (i + 1) * n * 32;
-                    const uint16_t *jhi1 = j_hi_b + (i + 1) * n * 32;
+                    __m512i le0_2 = zero, le1_2 = zero, he0_2 = zero, he1_2 = zero;
+                    __m512i le0_3 = zero, le1_3 = zero, he0_3 = zero, he1_3 = zero;
+                    const uint16_t *jlo0 = j_lo_b + (i + 0) * n * 32, *jhi0 = j_hi_b + (i + 0) * n * 32;
+                    const uint16_t *jlo1 = j_lo_b + (i + 1) * n * 32, *jhi1 = j_hi_b + (i + 1) * n * 32;
+                    const uint16_t *jlo2 = j_lo_b + (i + 2) * n * 32, *jhi2 = j_hi_b + (i + 2) * n * 32;
+                    const uint16_t *jlo3 = j_lo_b + (i + 3) * n * 32, *jhi3 = j_hi_b + (i + 3) * n * 32;
                     for (slong j = 0; j < n; j++) {
                         __m512i dle = d_le[j], dlo = d_lo[j];
-                        __m512i v_lo0 = _mm512_loadu_si512(jlo0 + j * 32);
-                        __m512i v_hi0 = _mm512_loadu_si512(jhi0 + j * 32);
-                        __m512i v_lo1 = _mm512_loadu_si512(jlo1 + j * 32);
-                        __m512i v_hi1 = _mm512_loadu_si512(jhi1 + j * 32);
+                        __m512i v_lo0 = _mm512_loadu_si512(jlo0 + j * 32), v_hi0 = _mm512_loadu_si512(jhi0 + j * 32);
+                        __m512i v_lo1 = _mm512_loadu_si512(jlo1 + j * 32), v_hi1 = _mm512_loadu_si512(jhi1 + j * 32);
+                        __m512i v_lo2 = _mm512_loadu_si512(jlo2 + j * 32), v_hi2 = _mm512_loadu_si512(jhi2 + j * 32);
+                        __m512i v_lo3 = _mm512_loadu_si512(jlo3 + j * 32), v_hi3 = _mm512_loadu_si512(jhi3 + j * 32);
                         le0_0 = _mm512_xor_si512(le0_0, _mm512_gf2p8mul_epi8(dle, v_lo0));
                         le1_0 = _mm512_xor_si512(le1_0, _mm512_gf2p8mul_epi8(dlo, v_lo0));
                         he0_0 = _mm512_xor_si512(he0_0, _mm512_gf2p8mul_epi8(dle, v_hi0));
@@ -4606,6 +4669,14 @@ static void split_gf2n_frob16_cdq(const split_gf2n_frob16_hom_t *H,
                         le1_1 = _mm512_xor_si512(le1_1, _mm512_gf2p8mul_epi8(dlo, v_lo1));
                         he0_1 = _mm512_xor_si512(he0_1, _mm512_gf2p8mul_epi8(dle, v_hi1));
                         he1_1 = _mm512_xor_si512(he1_1, _mm512_gf2p8mul_epi8(dlo, v_hi1));
+                        le0_2 = _mm512_xor_si512(le0_2, _mm512_gf2p8mul_epi8(dle, v_lo2));
+                        le1_2 = _mm512_xor_si512(le1_2, _mm512_gf2p8mul_epi8(dlo, v_lo2));
+                        he0_2 = _mm512_xor_si512(he0_2, _mm512_gf2p8mul_epi8(dle, v_hi2));
+                        he1_2 = _mm512_xor_si512(he1_2, _mm512_gf2p8mul_epi8(dlo, v_hi2));
+                        le0_3 = _mm512_xor_si512(le0_3, _mm512_gf2p8mul_epi8(dle, v_lo3));
+                        le1_3 = _mm512_xor_si512(le1_3, _mm512_gf2p8mul_epi8(dlo, v_lo3));
+                        he0_3 = _mm512_xor_si512(he0_3, _mm512_gf2p8mul_epi8(dle, v_hi3));
+                        he1_3 = _mm512_xor_si512(he1_3, _mm512_gf2p8mul_epi8(dlo, v_hi3));
                     }
                     _mm512_storeu_si512(Y_lo + (i + 0) * L + blk * 32,
                         split_gf216_reduce_clmul_quad(le0_0, le1_0, zero, zero, zero, zero));
@@ -4615,6 +4686,14 @@ static void split_gf2n_frob16_cdq(const split_gf2n_frob16_hom_t *H,
                         split_gf216_reduce_clmul_quad(le0_1, le1_1, zero, zero, zero, zero));
                     _mm512_storeu_si512(Y_hi + (i + 1) * L + blk * 32,
                         split_gf216_reduce_clmul_quad(he0_1, he1_1, zero, zero, zero, zero));
+                    _mm512_storeu_si512(Y_lo + (i + 2) * L + blk * 32,
+                        split_gf216_reduce_clmul_quad(le0_2, le1_2, zero, zero, zero, zero));
+                    _mm512_storeu_si512(Y_hi + (i + 2) * L + blk * 32,
+                        split_gf216_reduce_clmul_quad(he0_2, he1_2, zero, zero, zero, zero));
+                    _mm512_storeu_si512(Y_lo + (i + 3) * L + blk * 32,
+                        split_gf216_reduce_clmul_quad(le0_3, le1_3, zero, zero, zero, zero));
+                    _mm512_storeu_si512(Y_hi + (i + 3) * L + blk * 32,
+                        split_gf216_reduce_clmul_quad(he0_3, he1_3, zero, zero, zero, zero));
                 }
                 for (; i < n; i++) {
                     __m512i le0 = zero, le1 = zero, he0 = zero, he1 = zero;
@@ -4648,6 +4727,7 @@ static void split_gf2n_frob16_cdq(const split_gf2n_frob16_hom_t *H,
         /* Tier 2 O(n^2) Bilinear X_afft_cache (h in 1024..32768, L in 2048..65536) */
         int xl = lg - 10;
         if (xl < W->x_max_lvl && W->x_ready[xl]) {
+            slong m = H->m_prec;
             slong nblks = L >> 5;
             slong num_off = H->num_off;
             uint16_t *D_hat = W->afft_buf;
@@ -4661,12 +4741,9 @@ static void split_gf2n_frob16_cdq(const split_gf2n_frob16_hom_t *H,
             }
 
             const uint16_t *x_base = W->X_afft_cache + (size_t)split_frob16_x_off[xl] * (size_t)n;
-            const uint16_t *xp0_h = x_base + 0 * n * L;
-            const uint16_t *xc0_h = x_base + 1 * n * L;
-            const uint16_t *xp1_h = x_base + 2 * n * L;
-            const uint16_t *xc1_h = x_base + 3 * n * L;
+            const uint16_t *A0_h = x_base + 0 * n * L;
+            const uint16_t *A1_h = x_base + 1 * n * L;
 
-            const __m512i v_lam1 = _mm512_set1_epi8((char)H->lam1_8);
             __m512i *vd = W->vec_work;
             __m512i *d_le = vd + n;
             __m512i *d_lo = d_le + n;
@@ -4679,13 +4756,29 @@ static void split_gf2n_frob16_cdq(const split_gf2n_frob16_hom_t *H,
 
             for (slong blk = 0; blk < nblks; blk++) {
                 __m512i v_eval = _mm512_loadu_si512(g_split_afft16.eval_pt + blk * 32);
+                __m512i v_powh = _mm512_loadu_si512(g_split_afft16.eval_pow_h + L + blk * 32);
+                __m512i ev_kA, ev_kB, ph_kA, ph_kB;
+                split_gf216_prep_lhs(v_eval, &ev_kA, &ev_kB);
+                split_gf216_prep_lhs(v_powh, &ph_kA, &ph_kB);
+
                 for (slong j = 0; j < n; j++) {
                     vd[j] = _mm512_loadu_si512(D_hat + j * L + blk * 32);
                     split_gf216_prep_lhs(vd[j], &d_le[j], &d_lo[j]);
-                    vxp0[j] = _mm512_loadu_si512(xp0_h + j * L + blk * 32);
-                    vxc0[j] = _mm512_loadu_si512(xc0_h + j * L + blk * 32);
-                    vxp1[j] = _mm512_loadu_si512(xp1_h + j * L + blk * 32);
-                    vxc1[j] = _mm512_loadu_si512(xc1_h + j * L + blk * 32);
+
+                    __m512i va0 = _mm512_loadu_si512(A0_h + j * L + blk * 32);
+                    __m512i va1 = _mm512_loadu_si512(A1_h + j * L + blk * 32);
+                    __m512i vx0 = _mm512_set1_epi16((short)W->X[j * m + 0]);
+                    __m512i vxhm1 = _mm512_set1_epi16((short)W->X[j * m + h - 1]);
+                    __m512i vx2hm1 = _mm512_set1_epi16((short)W->X[j * m + 2 * h - 1]);
+
+                    vxc0[j] = _mm512_xor_si512(va0, vx0);
+                    vxc1[j] = va1;
+                    vxp0[j] = _mm512_xor_si512(
+                        split_gf216_mul_kAB(ev_kA, ev_kB, va0),
+                        split_gf216_mul_kAB(ph_kA, ph_kB, vxhm1));
+                    vxp1[j] = _mm512_xor_si512(
+                        _mm512_xor_si512(split_gf216_mul_kAB(ev_kA, ev_kB, va1), vxhm1),
+                        split_gf216_mul_kAB(ph_kA, ph_kB, vx2hm1));
                 }
 
                 slong qo = 0;
@@ -4707,55 +4800,59 @@ static void split_gf2n_frob16_cdq(const split_gf2n_frob16_hom_t *H,
 
                 slong i = 0;
                 for (; i + 4 <= n; i += 4) {
-                    __m512i ylo[4], yhi[4];
+                    __m512i ylo[4], yhi[4], gld[4];
                     split_gf216_dot4_u8_vec(&ylo[0], &ylo[1], &ylo[2], &ylo[3], w0_v,
                         H->gQ_off8 + (i + 0) * num_off, H->gQ_off8 + (i + 1) * num_off,
                         H->gQ_off8 + (i + 2) * num_off, H->gQ_off8 + (i + 3) * num_off, num_off);
                     split_gf216_dot4_u8_vec(&yhi[0], &yhi[1], &yhi[2], &yhi[3], w1_v,
                         H->gQ_off8 + (i + 0) * num_off, H->gQ_off8 + (i + 1) * num_off,
                         H->gQ_off8 + (i + 2) * num_off, H->gQ_off8 + (i + 3) * num_off, num_off);
+                    split_gf216_dot4_u8_vec(&gld[0], &gld[1], &gld[2], &gld[3], vd,
+                        H->gL8 + (i + 0) * n, H->gL8 + (i + 1) * n,
+                        H->gL8 + (i + 2) * n, H->gL8 + (i + 3) * n, n);
                     for (int u = 0; u < 4; u++) {
-                        slong r = i + u;
-                        __m512i gl_d = split_gf216_dot_u8_vec(vd, H->gL8 + r * n, n);
-                        ylo[u] = _mm512_xor_si512(ylo[u], split_gf216_mul_vec(gl_d, v_eval, zero, zero));
-                        if (r + 1 < n) {
-                            __m512i a0_e = _mm512_xor_si512(_mm512_gf2p8mul_epi8(d_le[r], vxc0[r + 1]),
-                                                            _mm512_gf2p8mul_epi8(d_le[r + 1], vxc0[r]));
-                            __m512i a0_o = _mm512_xor_si512(_mm512_gf2p8mul_epi8(d_lo[r], vxc0[r + 1]),
-                                                            _mm512_gf2p8mul_epi8(d_lo[r + 1], vxc0[r]));
+                        slong r_row = i + u;
+                        ylo[u] = _mm512_xor_si512(ylo[u], split_gf216_mul_kAB(ev_kA, ev_kB, gld[u]));
+                        if (r_row + 1 < n) {
+                            __m512i v_rl1 = _mm512_set1_epi8((char)H->row_lam1_8[r_row]);
+                            __m512i a0_e = _mm512_xor_si512(_mm512_gf2p8mul_epi8(d_le[r_row], vxc0[r_row + 1]),
+                                                            _mm512_gf2p8mul_epi8(d_le[r_row + 1], vxc0[r_row]));
+                            __m512i a0_o = _mm512_xor_si512(_mm512_gf2p8mul_epi8(d_lo[r_row], vxc0[r_row + 1]),
+                                                            _mm512_gf2p8mul_epi8(d_lo[r_row + 1], vxc0[r_row]));
                             __m512i b0 = split_gf216_reduce_clmul_quad(a0_e, a0_o, zero, zero, zero, zero);
-                            ylo[u] = _mm512_xor_si512(ylo[u], _mm512_gf2p8mul_epi8(b0, v_lam1));
+                            ylo[u] = _mm512_xor_si512(ylo[u], _mm512_gf2p8mul_epi8(b0, v_rl1));
 
-                            __m512i a1_e = _mm512_xor_si512(_mm512_gf2p8mul_epi8(d_le[r], vxc1[r + 1]),
-                                                            _mm512_gf2p8mul_epi8(d_le[r + 1], vxc1[r]));
-                            __m512i a1_o = _mm512_xor_si512(_mm512_gf2p8mul_epi8(d_lo[r], vxc1[r + 1]),
-                                                            _mm512_gf2p8mul_epi8(d_lo[r + 1], vxc1[r]));
+                            __m512i a1_e = _mm512_xor_si512(_mm512_gf2p8mul_epi8(d_le[r_row], vxc1[r_row + 1]),
+                                                            _mm512_gf2p8mul_epi8(d_le[r_row + 1], vxc1[r_row]));
+                            __m512i a1_o = _mm512_xor_si512(_mm512_gf2p8mul_epi8(d_lo[r_row], vxc1[r_row + 1]),
+                                                            _mm512_gf2p8mul_epi8(d_lo[r_row + 1], vxc1[r_row]));
                             __m512i b1 = split_gf216_reduce_clmul_quad(a1_e, a1_o, zero, zero, zero, zero);
-                            yhi[u] = _mm512_xor_si512(yhi[u], _mm512_gf2p8mul_epi8(b1, v_lam1));
+                            yhi[u] = _mm512_xor_si512(yhi[u], _mm512_gf2p8mul_epi8(b1, v_rl1));
                         }
-                        _mm512_storeu_si512(Y_lo + r * L + blk * 32, ylo[u]);
-                        _mm512_storeu_si512(Y_hi + r * L + blk * 32, yhi[u]);
+                        _mm512_storeu_si512(Y_lo + r_row * L + blk * 32, ylo[u]);
+                        _mm512_storeu_si512(Y_hi + r_row * L + blk * 32, yhi[u]);
                     }
                 }
                 for (; i < n; i++) {
                     __m512i ylo = split_gf216_dot_u8_vec(w0_v, H->gQ_off8 + i * num_off, num_off);
                     __m512i yhi = split_gf216_dot_u8_vec(w1_v, H->gQ_off8 + i * num_off, num_off);
                     __m512i gl_d = split_gf216_dot_u8_vec(vd, H->gL8 + i * n, n);
-                    ylo = _mm512_xor_si512(ylo, split_gf216_mul_vec(gl_d, v_eval, zero, zero));
+                    ylo = _mm512_xor_si512(ylo, split_gf216_mul_kAB(ev_kA, ev_kB, gl_d));
                     if (i + 1 < n) {
+                        __m512i v_rl1 = _mm512_set1_epi8((char)H->row_lam1_8[i]);
                         __m512i a0_e = _mm512_xor_si512(_mm512_gf2p8mul_epi8(d_le[i], vxc0[i + 1]),
                                                         _mm512_gf2p8mul_epi8(d_le[i + 1], vxc0[i]));
                         __m512i a0_o = _mm512_xor_si512(_mm512_gf2p8mul_epi8(d_lo[i], vxc0[i + 1]),
                                                         _mm512_gf2p8mul_epi8(d_lo[i + 1], vxc0[i]));
                         __m512i b0 = split_gf216_reduce_clmul_quad(a0_e, a0_o, zero, zero, zero, zero);
-                        ylo = _mm512_xor_si512(ylo, _mm512_gf2p8mul_epi8(b0, v_lam1));
+                        ylo = _mm512_xor_si512(ylo, _mm512_gf2p8mul_epi8(b0, v_rl1));
 
                         __m512i a1_e = _mm512_xor_si512(_mm512_gf2p8mul_epi8(d_le[i], vxc1[i + 1]),
                                                         _mm512_gf2p8mul_epi8(d_le[i + 1], vxc1[i]));
                         __m512i a1_o = _mm512_xor_si512(_mm512_gf2p8mul_epi8(d_lo[i], vxc1[i + 1]),
                                                         _mm512_gf2p8mul_epi8(d_lo[i + 1], vxc1[i]));
                         __m512i b1 = split_gf216_reduce_clmul_quad(a1_e, a1_o, zero, zero, zero, zero);
-                        yhi = _mm512_xor_si512(yhi, _mm512_gf2p8mul_epi8(b1, v_lam1));
+                        yhi = _mm512_xor_si512(yhi, _mm512_gf2p8mul_epi8(b1, v_rl1));
                     }
                     _mm512_storeu_si512(Y_lo + i * L + blk * 32, ylo);
                     _mm512_storeu_si512(Y_hi + i * L + blk * 32, yhi);
@@ -5876,34 +5973,20 @@ static void split_gf2n_frob16_lift_branch(const split_gf2n_frob16_hom_t *H,
             int r_lvl = 11 + xl;
             slong L_lvl = (slong)2048 << xl;
             uint16_t *x_base = W->X_afft_cache + (size_t)split_frob16_x_off[xl] * (size_t)n;
-            uint16_t *xp0_h = x_base + 0 * n * L_lvl;
-            uint16_t *xc0_h = x_base + 1 * n * L_lvl;
-            uint16_t *xp1_h = x_base + 2 * n * L_lvl;
-            uint16_t *xc1_h = x_base + 3 * n * L_lvl;
+            uint16_t *A0_h = x_base + 0 * n * L_lvl;
+            uint16_t *A1_h = x_base + 1 * n * L_lvl;
 
             for (slong a = 0; a < n; a++) {
-                uint16_t *p0 = xp0_h + a * L_lvl;
-                uint16_t *c0 = xc0_h + a * L_lvl;
-                uint16_t *p1 = xp1_h + a * L_lvl;
-                uint16_t *c1 = xc1_h + a * L_lvl;
+                uint16_t *p0 = A0_h + a * L_lvl;
+                uint16_t *p1 = A1_h + a * L_lvl;
 
-                p0[0] = 0;
-                memcpy(p0 + 1, W->X + a * m, (size_t)(h_lvl - 1) * sizeof(uint16_t));
+                memcpy(p0, W->X + a * m, (size_t)h_lvl * sizeof(uint16_t));
                 memset(p0 + h_lvl, 0, (size_t)h_lvl * sizeof(uint16_t));
                 split_afft16_fwd_halfzero(p0, r_lvl);
 
-                c0[0] = 0;
-                memcpy(c0 + 1, W->X + a * m + 1, (size_t)(h_lvl - 1) * sizeof(uint16_t));
-                memset(c0 + h_lvl, 0, (size_t)h_lvl * sizeof(uint16_t));
-                split_afft16_fwd_halfzero(c0, r_lvl);
-
-                memcpy(p1, W->X + a * m + (h_lvl - 1), (size_t)h_lvl * sizeof(uint16_t));
+                memcpy(p1, W->X + a * m + h_lvl, (size_t)h_lvl * sizeof(uint16_t));
                 memset(p1 + h_lvl, 0, (size_t)h_lvl * sizeof(uint16_t));
                 split_afft16_fwd_halfzero(p1, r_lvl);
-
-                memcpy(c1, W->X + a * m + h_lvl, (size_t)h_lvl * sizeof(uint16_t));
-                memset(c1 + h_lvl, 0, (size_t)h_lvl * sizeof(uint16_t));
-                split_afft16_fwd_halfzero(c1, r_lvl);
             }
             W->x_ready[xl] = 1;
         }
@@ -5995,6 +6078,13 @@ static void split_gf2n_extract_candidates(const split_gf2n_qsys_t *sq,
     slong m_stride = (m + 127) & ~(slong)127;
 
     int nthreads = (m < 256) ? 1 : FLINT_MAX(1, (int)flint_get_num_threads());
+    {
+        /* SMT siblings share L2 and thrash the L2-resident J/X caches: cap at physical cores */
+        split_phys_cores_t pc_cap;
+        split_detect_phys_cores(&pc_cap);
+        if (pc_cap.n_phys > 0 && nthreads > pc_cap.n_phys)
+            nthreads = pc_cap.n_phys;
+    }
     int use_frob16 = 0;
     int use_gfni_u8 = 0;
 #if SPLIT_HAVE_AFFT16 && SPLIT_AFFT16_USE_GFNI

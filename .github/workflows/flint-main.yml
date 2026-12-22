@@ -73,7 +73,7 @@ jobs:
           else
             extra_flint=()
             if [[ "$(uname -m)" == x86_64 ]]; then
-              extra_flint+=(--enable-avx2)
+              extra_flint+=(--build=x86_64v3-pc-linux-gnu --host=x86_64v3-pc-linux-gnu)
             fi
             ./configure --prefix="$prefix" --enable-static --disable-shared "${extra_flint[@]}"
             jobs=$(nproc)
@@ -93,6 +93,9 @@ jobs:
             mpfr=$(gcc -print-file-name=libmpfr.a)
             options=(-DCMAKE_EXE_LINKER_FLAGS=-static -DOpenMP_C_LIB_NAMES=gomp
                      "-DOpenMP_gomp_LIBRARY=$(gcc -print-file-name=libgomp.a)")
+            if [[ "$(uname -m)" == x86_64 ]]; then
+              options+=(-DDRSOLVE_MARCH=x86-64-v3)
+            fi
           fi
           cmake -S . -B build-main -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DDRSOLVE_STATIC=ON -DDRSOLVE_BUILD_ATTACK=OFF -DBUILD_TESTING=ON \

@@ -42,11 +42,14 @@ typedef struct {
     uint8_t red4_hi[16];
     uint16_t tw_val[SPLIT_AFFT16_MAX_LEN / 2];
     uint16_t eval_pt[SPLIT_AFFT16_MAX_LEN];
+    uint16_t eval_pow_h[2 * SPLIT_AFFT16_MAX_LEN]; /* [L + idx] = eval_pt[idx]^{L/2} for L = 2..65536 */
 #if SPLIT_AFFT16_USE_GFNI
     uint16_t tw_kA[SPLIT_AFFT16_MAX_LEN / 2];
     uint16_t tw_kB[SPLIT_AFFT16_MAX_LEN / 2];
     uint16_t local_kA[5][32];
     uint16_t local_kB[5][32];
+    uint16_t tw_u8_dup[128];
+    uint16_t local_u8_dup[5][32];
     uint8_t gfni_log[256];
     uint8_t gfni_exp[512];
 #else
@@ -151,6 +154,147 @@ FLINT_FORCE_INLINE void split_gf216_dot4_u8_vec(
         r3 = _mm512_xor_si512(r3, _mm512_gf2p8mul_epi8(v, _mm512_set1_epi8((char)c3[q])));
     }
     *o0 = r0; *o1 = r1; *o2 = r2; *o3 = r3;
+}
+
+/* 4-row register-blocked GFNI subfield dot product over F_{2^{32}} = (lo, hi) */
+FLINT_FORCE_INLINE void split_gf232_dot4_u8_vec(
+    __m512i *l0, __m512i *h0, __m512i *l1, __m512i *h1,
+    __m512i *l2, __m512i *h2, __m512i *l3, __m512i *h3,
+    const __m512i *vecs_lo, const __m512i *vecs_hi,
+    const uint8_t *c0, const uint8_t *c1, const uint8_t *c2, const uint8_t *c3, slong K)
+{
+    __m512i rl0 = _mm512_setzero_si512(), rh0 = _mm512_setzero_si512();
+    __m512i rl1 = _mm512_setzero_si512(), rh1 = _mm512_setzero_si512();
+    __m512i rl2 = _mm512_setzero_si512(), rh2 = _mm512_setzero_si512();
+    __m512i rl3 = _mm512_setzero_si512(), rh3 = _mm512_setzero_si512();
+    for (slong q = 0; q < K; q++) {
+        __m512i vl = vecs_lo[q], vh = vecs_hi[q];
+        __m512i vc0 = _mm512_set1_epi8((char)c0[q]);
+        __m512i vc1 = _mm512_set1_epi8((char)c1[q]);
+        __m512i vc2 = _mm512_set1_epi8((char)c2[q]);
+        __m512i vc3 = _mm512_set1_epi8((char)c3[q]);
+        rl0 = _mm512_xor_si512(rl0, _mm512_gf2p8mul_epi8(vl, vc0));
+        rh0 = _mm512_xor_si512(rh0, _mm512_gf2p8mul_epi8(vh, vc0));
+        rl1 = _mm512_xor_si512(rl1, _mm512_gf2p8mul_epi8(vl, vc1));
+        rh1 = _mm512_xor_si512(rh1, _mm512_gf2p8mul_epi8(vh, vc1));
+        rl2 = _mm512_xor_si512(rl2, _mm512_gf2p8mul_epi8(vl, vc2));
+        rh2 = _mm512_xor_si512(rh2, _mm512_gf2p8mul_epi8(vh, vc2));
+        rl3 = _mm512_xor_si512(rl3, _mm512_gf2p8mul_epi8(vl, vc3));
+        rh3 = _mm512_xor_si512(rh3, _mm512_gf2p8mul_epi8(vh, vc3));
+    }
+    *l0 = rl0; *h0 = rh0; *l1 = rl1; *h1 = rh1;
+    *l2 = rl2; *h2 = rh2; *l3 = rl3; *h3 = rh3;
+}
+
+/* Vector-of-ZMM 1-instruction GFNI Cantor AFFT in U (L_U <= 256, twiddles in F_{2^8}^{GFNI}) */
+static void split_afft_zmm_te(__m512i *a, int base, int N, int M, int stride)
+{
+    if (N <= M) return;
+    int H = N >> 1, Q = H / M;
+    for (int i = 0; i < H - Q; i++)
+        a[base + (Q + i) * stride] = _mm512_xor_si512(a[base + (Q + i) * stride], a[base + (H + i) * stride]);
+    for (int i = 0; i < Q; i++)
+        a[base + (Q + i) * stride] = _mm512_xor_si512(a[base + (Q + i) * stride], a[base + (2 * H - Q + i) * stride]);
+    for (int i = 0; i < Q; i++)
+        a[base + (H + i) * stride] = _mm512_xor_si512(a[base + (H + i) * stride], a[base + (2 * H - Q + i) * stride]);
+    split_afft_zmm_te(a, base, H, M, stride);
+    split_afft_zmm_te(a, base + H * stride, H, M, stride);
+}
+
+static void split_afft_zmm_tc(__m512i *a, int base, int N, int M, int stride)
+{
+    if (N <= M) return;
+    int H = N >> 1, Q = H / M;
+    split_afft_zmm_tc(a, base, H, M, stride);
+    split_afft_zmm_tc(a, base + H * stride, H, M, stride);
+    for (int i = 0; i < Q; i++)
+        a[base + (H + i) * stride] = _mm512_xor_si512(a[base + (H + i) * stride], a[base + (2 * H - Q + i) * stride]);
+    for (int i = 0; i < Q; i++)
+        a[base + (Q + i) * stride] = _mm512_xor_si512(a[base + (Q + i) * stride], a[base + (2 * H - Q + i) * stride]);
+    for (int i = 0; i < H - Q; i++)
+        a[base + (Q + i) * stride] = _mm512_xor_si512(a[base + (Q + i) * stride], a[base + (H + i) * stride]);
+}
+
+static void split_afft_zmm_m2c(__m512i *a, int off, int K, int stride)
+{
+    if (K <= 2) return;
+    split_afft_zmm_te(a, off, K, 2, stride);
+    split_afft_zmm_m2c(a, off, K >> 1, stride << 1);
+    split_afft_zmm_m2c(a, off + stride, K >> 1, stride << 1);
+}
+
+static void split_afft_zmm_c2m(__m512i *a, int off, int K, int stride)
+{
+    if (K <= 2) return;
+    split_afft_zmm_c2m(a, off, K >> 1, stride << 1);
+    split_afft_zmm_c2m(a, off + stride, K >> 1, stride << 1);
+    split_afft_zmm_tc(a, off, K, 2, stride);
+}
+
+static inline void split_afft_zmm_bfly_fwd(__m512i *a, int r, int b_base)
+{
+    int L = 1 << r;
+    for (int s = r - 1; s >= 0; s--) {
+        int half = 1 << s;
+        int nblks = L >> (s + 1);
+        int b_off = b_base << (r - 1 - s);
+        for (int b = 0; b < nblks; b++) {
+            uint8_t tw = (uint8_t)g_split_afft16.tw_val[b_off + b];
+            int base = 2 * b * half;
+            if (tw == 0) {
+                for (int j = 0; j < half; j++)
+                    a[base + half + j] = _mm512_xor_si512(a[base + half + j], a[base + j]);
+            } else {
+                __m512i vtw = _mm512_set1_epi8((char)tw);
+                for (int j = 0; j < half; j++) {
+                    __m512i f0 = _mm512_xor_si512(a[base + j], _mm512_gf2p8mul_epi8(a[base + half + j], vtw));
+                    a[base + j] = f0;
+                    a[base + half + j] = _mm512_xor_si512(f0, a[base + half + j]);
+                }
+            }
+        }
+    }
+}
+
+static inline void split_afft_zmm_fwd_halfzero(__m512i *a, int r)
+{
+    int half = 1 << (r - 1);
+    split_afft_zmm_m2c(a, 0, half, 1);
+    memcpy(a + half, a, (size_t)half * sizeof(__m512i));
+    split_afft_zmm_bfly_fwd(a, r - 1, 0);
+    split_afft_zmm_bfly_fwd(a + half, r - 1, 1);
+}
+
+static inline void split_afft_zmm_fwd(__m512i *a, int r)
+{
+    split_afft_zmm_m2c(a, 0, 1 << r, 1);
+    split_afft_zmm_bfly_fwd(a, r, 0);
+}
+
+static inline void split_afft_zmm_inv(__m512i *a, int r)
+{
+    int L = 1 << r;
+    for (int s = 0; s < r; s++) {
+        int half = 1 << s;
+        int nblks = L >> (s + 1);
+        for (int b = 0; b < nblks; b++) {
+            uint8_t tw = (uint8_t)g_split_afft16.tw_val[b];
+            int base = 2 * b * half;
+            if (tw == 0) {
+                for (int j = 0; j < half; j++)
+                    a[base + half + j] = _mm512_xor_si512(a[base + half + j], a[base + j]);
+            } else {
+                __m512i vtw = _mm512_set1_epi8((char)tw);
+                for (int j = 0; j < half; j++) {
+                    __m512i f0 = a[base + j];
+                    __m512i c1 = _mm512_xor_si512(f0, a[base + half + j]);
+                    a[base + j] = _mm512_xor_si512(f0, _mm512_gf2p8mul_epi8(c1, vtw));
+                    a[base + half + j] = c1;
+                }
+            }
+        }
+    }
+    split_afft_zmm_c2m(a, 0, L, 1);
 }
 
 FLINT_FORCE_INLINE uint16_t split_gf216_kA_scalar(uint16_t t)
@@ -267,6 +411,20 @@ static void split_afft16_global_init(void)
                     g_split_afft16.eval_pt[step + m] = g_split_afft16.eval_pt[m] ^ bj;
             }
 
+            memset(g_split_afft16.eval_pow_h, 0, sizeof(g_split_afft16.eval_pow_h));
+            for (int r = 1; r <= SPLIT_AFFT16_MAX_LOG2; r++) {
+                size_t L = (size_t)1 << r;
+                g_split_afft16.eval_pow_h[L] = 0;
+                for (int j = 0; j < r; j++) {
+                    uint16_t bp = g_split_afft16.beta[j];
+                    for (int sq = 0; sq < r - 1; sq++)
+                        bp = split_gf216_mul_scalar(bp, bp);
+                    size_t step = (size_t)1 << j;
+                    for (size_t m = 0; m < step; m++)
+                        g_split_afft16.eval_pow_h[L + step + m] = g_split_afft16.eval_pow_h[L + m] ^ bp;
+                }
+            }
+
 #if SPLIT_AFFT16_USE_GFNI
             memset(g_split_afft16.gfni_log, 0, sizeof(g_split_afft16.gfni_log));
             memset(g_split_afft16.gfni_exp, 0, sizeof(g_split_afft16.gfni_exp));
@@ -296,17 +454,24 @@ static void split_afft16_global_init(void)
                 g_split_afft16.tw_kA[b] = split_gf216_kA_scalar(g_split_afft16.tw_val[b]);
                 g_split_afft16.tw_kB[b] = split_gf216_kB_scalar(g_split_afft16.tw_val[b]);
             }
+            for (int b = 0; b < 128; b++) {
+                uint16_t t8 = g_split_afft16.tw_val[b] & 0xFFU;
+                g_split_afft16.tw_u8_dup[b] = (uint16_t)(t8 | (t8 << 8));
+            }
             for (int s = 0; s <= 4; s++) {
                 int half = 1 << s;
                 int nsub = 16 >> s;
                 for (int sub = 0; sub < nsub; sub++) {
                     uint16_t ka = g_split_afft16.tw_kA[sub];
                     uint16_t kb = g_split_afft16.tw_kB[sub];
+                    uint16_t u8d = g_split_afft16.tw_u8_dup[sub];
                     for (int j = 0; j < half; j++) {
                         g_split_afft16.local_kA[s][2 * sub * half + j] = ka;
                         g_split_afft16.local_kA[s][(2 * sub + 1) * half + j] = ka;
                         g_split_afft16.local_kB[s][2 * sub * half + j] = kb;
                         g_split_afft16.local_kB[s][(2 * sub + 1) * half + j] = kb;
+                        g_split_afft16.local_u8_dup[s][2 * sub * half + j] = u8d;
+                        g_split_afft16.local_u8_dup[s][(2 * sub + 1) * half + j] = u8d;
                     }
                 }
             }
@@ -1361,15 +1526,32 @@ static void split_afft16_butterflies_fwd(uint16_t *a, int r, size_t b_base)
         for (size_t b = 0; b < nblks; b++) {
             size_t gb = b_off + b;
             uint16_t *p0 = a + (4 * b) * q, *p1 = p0 + q, *p2 = p0 + 2 * q, *p3 = p0 + 3 * q;
-            __m512i vkA1 = _mm512_set1_epi16((short)g_split_afft16.tw_kA[2 * gb + 1]);
-            __m512i vkB1 = _mm512_set1_epi16((short)g_split_afft16.tw_kB[2 * gb + 1]);
             if (gb == 0) {
+                __m512i vtw1 = _mm512_set1_epi16((short)g_split_afft16.tw_u8_dup[1]);
                 for (size_t j = 0; j < q; j += 32) {
                     __m512i v0 = _mm512_loadu_si512(p0 + j), v1 = _mm512_loadu_si512(p1 + j);
                     __m512i u2 = _mm512_xor_si512(v0, _mm512_loadu_si512(p2 + j));
                     __m512i u3 = _mm512_xor_si512(v1, _mm512_loadu_si512(p3 + j));
                     _mm512_storeu_si512(p1 + j, _mm512_xor_si512(v0, v1));
-                    __m512i y2 = _mm512_xor_si512(u2, split_gf216_mul_kAB(vkA1, vkB1, u3));
+                    __m512i y2 = _mm512_xor_si512(u2, _mm512_gf2p8mul_epi8(u3, vtw1));
+                    _mm512_storeu_si512(p2 + j, y2);
+                    _mm512_storeu_si512(p3 + j, _mm512_xor_si512(y2, u3));
+                }
+            } else if (gb < 64) {
+                __m512i vtw  = _mm512_set1_epi16((short)g_split_afft16.tw_u8_dup[gb]);
+                __m512i vtw0 = _mm512_set1_epi16((short)g_split_afft16.tw_u8_dup[2 * gb]);
+                __m512i vtw1 = _mm512_set1_epi16((short)g_split_afft16.tw_u8_dup[2 * gb + 1]);
+                for (size_t j = 0; j < q; j += 32) {
+                    __m512i v0 = _mm512_loadu_si512(p0 + j), v1 = _mm512_loadu_si512(p1 + j);
+                    __m512i v2 = _mm512_loadu_si512(p2 + j), v3 = _mm512_loadu_si512(p3 + j);
+                    __m512i t0 = _mm512_xor_si512(v0, _mm512_gf2p8mul_epi8(v2, vtw));
+                    __m512i u2 = _mm512_xor_si512(t0, v2);
+                    __m512i t1 = _mm512_xor_si512(v1, _mm512_gf2p8mul_epi8(v3, vtw));
+                    __m512i u3 = _mm512_xor_si512(t1, v3);
+                    __m512i y0 = _mm512_xor_si512(t0, _mm512_gf2p8mul_epi8(t1, vtw0));
+                    __m512i y2 = _mm512_xor_si512(u2, _mm512_gf2p8mul_epi8(u3, vtw1));
+                    _mm512_storeu_si512(p0 + j, y0);
+                    _mm512_storeu_si512(p1 + j, _mm512_xor_si512(y0, t1));
                     _mm512_storeu_si512(p2 + j, y2);
                     _mm512_storeu_si512(p3 + j, _mm512_xor_si512(y2, u3));
                 }
@@ -1378,6 +1560,8 @@ static void split_afft16_butterflies_fwd(uint16_t *a, int r, size_t b_base)
                 __m512i vkB = _mm512_set1_epi16((short)g_split_afft16.tw_kB[gb]);
                 __m512i vkA0 = _mm512_set1_epi16((short)g_split_afft16.tw_kA[2 * gb]);
                 __m512i vkB0 = _mm512_set1_epi16((short)g_split_afft16.tw_kB[2 * gb]);
+                __m512i vkA1 = _mm512_set1_epi16((short)g_split_afft16.tw_kA[2 * gb + 1]);
+                __m512i vkB1 = _mm512_set1_epi16((short)g_split_afft16.tw_kB[2 * gb + 1]);
                 for (size_t j = 0; j < q; j += 32) {
                     __m512i v0 = _mm512_loadu_si512(p0 + j), v1 = _mm512_loadu_si512(p1 + j);
                     __m512i v2 = _mm512_loadu_si512(p2 + j), v3 = _mm512_loadu_si512(p3 + j);
@@ -1407,25 +1591,16 @@ static void split_afft16_butterflies_fwd(uint16_t *a, int r, size_t b_base)
         for (size_t b = b_start; b < nblks; b++) {
             size_t gb = b_off + b;
             uint16_t *p0 = a + (2 * b) * half, *p1 = p0 + half;
-            __m512i vkA = _mm512_set1_epi16((short)g_split_afft16.tw_kA[gb]);
-            __m512i vkB = _mm512_set1_epi16((short)g_split_afft16.tw_kB[gb]);
             __m512i v0 = _mm512_loadu_si512(p0), v1 = _mm512_loadu_si512(p1);
-            __m512i f0 = _mm512_xor_si512(v0, split_gf216_mul_kAB(vkA, vkB, v1));
+            __m512i prod = (gb < 128)
+                ? _mm512_gf2p8mul_epi8(v1, _mm512_set1_epi16((short)g_split_afft16.tw_u8_dup[gb]))
+                : split_gf216_mul_kAB(_mm512_set1_epi16((short)g_split_afft16.tw_kA[gb]),
+                                      _mm512_set1_epi16((short)g_split_afft16.tw_kB[gb]), v1);
+            __m512i f0 = _mm512_xor_si512(v0, prod);
             _mm512_storeu_si512(p0, f0);
             _mm512_storeu_si512(p1, _mm512_xor_si512(f0, v1));
         }
     }
-
-    const __m512i loc4A = _mm512_loadu_si512(g_split_afft16.local_kA[4]);
-    const __m512i loc4B = _mm512_loadu_si512(g_split_afft16.local_kB[4]);
-    const __m512i loc3A = _mm512_loadu_si512(g_split_afft16.local_kA[3]);
-    const __m512i loc3B = _mm512_loadu_si512(g_split_afft16.local_kB[3]);
-    const __m512i loc2A = _mm512_loadu_si512(g_split_afft16.local_kA[2]);
-    const __m512i loc2B = _mm512_loadu_si512(g_split_afft16.local_kB[2]);
-    const __m512i loc1A = _mm512_loadu_si512(g_split_afft16.local_kA[1]);
-    const __m512i loc1B = _mm512_loadu_si512(g_split_afft16.local_kB[1]);
-    const __m512i loc0A = _mm512_loadu_si512(g_split_afft16.local_kA[0]);
-    const __m512i loc0B = _mm512_loadu_si512(g_split_afft16.local_kB[0]);
 
     const __m512i p4_hi = _mm512_setr_epi64(4, 5, 6, 7, 4, 5, 6, 7);
     const __m512i p3_hi = _mm512_setr_epi64(2, 3, 2, 3, 6, 7, 6, 7);
@@ -1438,38 +1613,91 @@ static void split_afft16_butterflies_fwd(uint16_t *a, int r, size_t b_base)
 
     size_t nchunks = L >> 5;
     size_t c_off = b_base << (r - 5);
-    for (size_t c = 0; c < nchunks; c++) {
-        size_t gc = c_off + c;
-        __m512i v = _mm512_loadu_si512(a + c * 32);
+    size_t c = 0;
+    if (c_off < 8) {
+        const __m512i loc3U = _mm512_loadu_si512(g_split_afft16.local_u8_dup[3]);
+        const __m512i loc2U = _mm512_loadu_si512(g_split_afft16.local_u8_dup[2]);
+        const __m512i loc1U = _mm512_loadu_si512(g_split_afft16.local_u8_dup[1]);
+        const __m512i loc0U = _mm512_loadu_si512(g_split_afft16.local_u8_dup[0]);
+        size_t c_u8_lim = (c_off + nchunks <= 8) ? nchunks : (8 - c_off);
+        for (; c < c_u8_lim; c++) {
+            size_t gc = c_off + c;
+            __m512i v = _mm512_loadu_si512(a + c * 32);
+            __m512i tw, prod;
 
-        __m512i ka = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kA[gc]), loc4A);
-        __m512i kb = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kB[gc]), loc4B);
-        __m512i prod = split_gf216_mul_kAB(ka, kb, _mm512_permutexvar_epi64(p4_hi, v));
-        v = _mm512_xor_si512(v, split_afft16_mask_xor_epi16(prod, 0xFFFF0000U, prod, _mm512_permutexvar_epi64(p4_lo, v)));
+            if (gc == 0) {
+                v = split_afft16_mask_xor_epi16(v, 0xFFFF0000U, v, _mm512_permutexvar_epi64(p4_lo, v));
+            } else {
+                tw = _mm512_set1_epi16((short)g_split_afft16.tw_u8_dup[gc]);
+                prod = _mm512_gf2p8mul_epi8(_mm512_permutexvar_epi64(p4_hi, v), tw);
+                v = _mm512_xor_si512(v, split_afft16_mask_xor_epi16(prod, 0xFFFF0000U, prod, _mm512_permutexvar_epi64(p4_lo, v)));
+            }
 
-        ka = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kA[gc << 1]), loc3A);
-        kb = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kB[gc << 1]), loc3B);
-        prod = split_gf216_mul_kAB(ka, kb, _mm512_permutexvar_epi64(p3_hi, v));
-        v = _mm512_xor_si512(v, split_afft16_mask_xor_epi16(prod, 0xFF00FF00U, prod, _mm512_permutexvar_epi64(p3_lo, v)));
+            tw = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_u8_dup[gc << 1]), loc3U);
+            prod = _mm512_gf2p8mul_epi8(_mm512_permutexvar_epi64(p3_hi, v), tw);
+            v = _mm512_xor_si512(v, split_afft16_mask_xor_epi16(prod, 0xFF00FF00U, prod, _mm512_permutexvar_epi64(p3_lo, v)));
 
-        ka = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kA[gc << 2]), loc2A);
-        kb = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kB[gc << 2]), loc2B);
-        prod = split_gf216_mul_kAB(ka, kb, _mm512_permutexvar_epi64(p2_hi, v));
-        v = _mm512_xor_si512(v, split_afft16_mask_xor_epi16(prod, 0xF0F0F0F0U, prod, _mm512_permutexvar_epi64(p2_lo, v)));
+            tw = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_u8_dup[gc << 2]), loc2U);
+            prod = _mm512_gf2p8mul_epi8(_mm512_permutexvar_epi64(p2_hi, v), tw);
+            v = _mm512_xor_si512(v, split_afft16_mask_xor_epi16(prod, 0xF0F0F0F0U, prod, _mm512_permutexvar_epi64(p2_lo, v)));
 
-        ka = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kA[gc << 3]), loc1A);
-        kb = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kB[gc << 3]), loc1B);
-        prod = split_gf216_mul_kAB(ka, kb, _mm512_permutexvar_epi32(p1_hi, v));
-        v = _mm512_xor_si512(v, split_afft16_mask_xor_epi16(prod, 0xCCCCCCCCU, prod, _mm512_permutexvar_epi32(p1_lo, v)));
+            tw = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_u8_dup[gc << 3]), loc1U);
+            prod = _mm512_gf2p8mul_epi8(_mm512_permutexvar_epi32(p1_hi, v), tw);
+            v = _mm512_xor_si512(v, split_afft16_mask_xor_epi16(prod, 0xCCCCCCCCU, prod, _mm512_permutexvar_epi32(p1_lo, v)));
 
-        ka = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kA[gc << 4]), loc0A);
-        kb = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kB[gc << 4]), loc0B);
-        __m512i vlo0 = _mm512_or_si512(_mm512_and_si512(v, _mm512_set1_epi32(0x0000FFFF)), _mm512_slli_epi32(v, 16));
-        __m512i vhi0 = _mm512_or_si512(_mm512_srli_epi32(v, 16), _mm512_and_si512(v, _mm512_set1_epi32((int)0xFFFF0000U)));
-        prod = split_gf216_mul_kAB(ka, kb, vhi0);
-        v = _mm512_xor_si512(v, split_afft16_mask_xor_epi16(prod, 0xAAAAAAAAU, prod, vlo0));
+            tw = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_u8_dup[gc << 4]), loc0U);
+            __m512i vlo0 = _mm512_or_si512(_mm512_and_si512(v, _mm512_set1_epi32(0x0000FFFF)), _mm512_slli_epi32(v, 16));
+            __m512i vhi0 = _mm512_or_si512(_mm512_srli_epi32(v, 16), _mm512_and_si512(v, _mm512_set1_epi32((int)0xFFFF0000U)));
+            prod = _mm512_gf2p8mul_epi8(vhi0, tw);
+            v = _mm512_xor_si512(v, split_afft16_mask_xor_epi16(prod, 0xAAAAAAAAU, prod, vlo0));
 
-        _mm512_storeu_si512(a + c * 32, v);
+            _mm512_storeu_si512(a + c * 32, v);
+        }
+    }
+    if (c < nchunks) {
+        const __m512i loc4A = _mm512_loadu_si512(g_split_afft16.local_kA[4]);
+        const __m512i loc4B = _mm512_loadu_si512(g_split_afft16.local_kB[4]);
+        const __m512i loc3A = _mm512_loadu_si512(g_split_afft16.local_kA[3]);
+        const __m512i loc3B = _mm512_loadu_si512(g_split_afft16.local_kB[3]);
+        const __m512i loc2A = _mm512_loadu_si512(g_split_afft16.local_kA[2]);
+        const __m512i loc2B = _mm512_loadu_si512(g_split_afft16.local_kB[2]);
+        const __m512i loc1A = _mm512_loadu_si512(g_split_afft16.local_kA[1]);
+        const __m512i loc1B = _mm512_loadu_si512(g_split_afft16.local_kB[1]);
+        const __m512i loc0A = _mm512_loadu_si512(g_split_afft16.local_kA[0]);
+        const __m512i loc0B = _mm512_loadu_si512(g_split_afft16.local_kB[0]);
+        for (; c < nchunks; c++) {
+            size_t gc = c_off + c;
+            __m512i v = _mm512_loadu_si512(a + c * 32);
+
+            __m512i ka = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kA[gc]), loc4A);
+            __m512i kb = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kB[gc]), loc4B);
+            __m512i prod = split_gf216_mul_kAB(ka, kb, _mm512_permutexvar_epi64(p4_hi, v));
+            v = _mm512_xor_si512(v, split_afft16_mask_xor_epi16(prod, 0xFFFF0000U, prod, _mm512_permutexvar_epi64(p4_lo, v)));
+
+            ka = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kA[gc << 1]), loc3A);
+            kb = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kB[gc << 1]), loc3B);
+            prod = split_gf216_mul_kAB(ka, kb, _mm512_permutexvar_epi64(p3_hi, v));
+            v = _mm512_xor_si512(v, split_afft16_mask_xor_epi16(prod, 0xFF00FF00U, prod, _mm512_permutexvar_epi64(p3_lo, v)));
+
+            ka = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kA[gc << 2]), loc2A);
+            kb = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kB[gc << 2]), loc2B);
+            prod = split_gf216_mul_kAB(ka, kb, _mm512_permutexvar_epi64(p2_hi, v));
+            v = _mm512_xor_si512(v, split_afft16_mask_xor_epi16(prod, 0xF0F0F0F0U, prod, _mm512_permutexvar_epi64(p2_lo, v)));
+
+            ka = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kA[gc << 3]), loc1A);
+            kb = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kB[gc << 3]), loc1B);
+            prod = split_gf216_mul_kAB(ka, kb, _mm512_permutexvar_epi32(p1_hi, v));
+            v = _mm512_xor_si512(v, split_afft16_mask_xor_epi16(prod, 0xCCCCCCCCU, prod, _mm512_permutexvar_epi32(p1_lo, v)));
+
+            ka = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kA[gc << 4]), loc0A);
+            kb = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kB[gc << 4]), loc0B);
+            __m512i vlo0 = _mm512_or_si512(_mm512_and_si512(v, _mm512_set1_epi32(0x0000FFFF)), _mm512_slli_epi32(v, 16));
+            __m512i vhi0 = _mm512_or_si512(_mm512_srli_epi32(v, 16), _mm512_and_si512(v, _mm512_set1_epi32((int)0xFFFF0000U)));
+            prod = split_gf216_mul_kAB(ka, kb, vhi0);
+            v = _mm512_xor_si512(v, split_afft16_mask_xor_epi16(prod, 0xAAAAAAAAU, prod, vlo0));
+
+            _mm512_storeu_si512(a + c * 32, v);
+        }
     }
 }
 
@@ -1496,17 +1724,6 @@ static void split_afft16_butterflies_inv(uint16_t *a, int r, size_t b_base)
         return;
     }
 
-    const __m512i loc4A = _mm512_loadu_si512(g_split_afft16.local_kA[4]);
-    const __m512i loc4B = _mm512_loadu_si512(g_split_afft16.local_kB[4]);
-    const __m512i loc3A = _mm512_loadu_si512(g_split_afft16.local_kA[3]);
-    const __m512i loc3B = _mm512_loadu_si512(g_split_afft16.local_kB[3]);
-    const __m512i loc2A = _mm512_loadu_si512(g_split_afft16.local_kA[2]);
-    const __m512i loc2B = _mm512_loadu_si512(g_split_afft16.local_kB[2]);
-    const __m512i loc1A = _mm512_loadu_si512(g_split_afft16.local_kA[1]);
-    const __m512i loc1B = _mm512_loadu_si512(g_split_afft16.local_kB[1]);
-    const __m512i loc0A = _mm512_loadu_si512(g_split_afft16.local_kA[0]);
-    const __m512i loc0B = _mm512_loadu_si512(g_split_afft16.local_kB[0]);
-
     const __m512i p4_hi = _mm512_setr_epi64(4, 5, 6, 7, 4, 5, 6, 7);
     const __m512i p3_hi = _mm512_setr_epi64(2, 3, 2, 3, 6, 7, 6, 7);
     const __m512i p2_hi = _mm512_setr_epi64(1, 1, 3, 3, 5, 5, 7, 7);
@@ -1518,38 +1735,89 @@ static void split_afft16_butterflies_inv(uint16_t *a, int r, size_t b_base)
 
     size_t nchunks = L >> 5;
     size_t c_off = b_base << (r - 5);
-    for (size_t c = 0; c < nchunks; c++) {
-        size_t gc = c_off + c;
-        __m512i v = _mm512_loadu_si512(a + c * 32);
+    size_t c = 0;
+    if (c_off < 8) {
+        const __m512i loc3U = _mm512_loadu_si512(g_split_afft16.local_u8_dup[3]);
+        const __m512i loc2U = _mm512_loadu_si512(g_split_afft16.local_u8_dup[2]);
+        const __m512i loc1U = _mm512_loadu_si512(g_split_afft16.local_u8_dup[1]);
+        const __m512i loc0U = _mm512_loadu_si512(g_split_afft16.local_u8_dup[0]);
+        size_t c_u8_lim = (c_off + nchunks <= 8) ? nchunks : (8 - c_off);
+        for (; c < c_u8_lim; c++) {
+            size_t gc = c_off + c;
+            __m512i v = _mm512_loadu_si512(a + c * 32);
+            __m512i tw;
 
-        __m512i vlo0 = _mm512_or_si512(_mm512_and_si512(v, _mm512_set1_epi32(0x0000FFFF)), _mm512_slli_epi32(v, 16));
-        v = split_afft16_mask_xor_epi16(v, 0xAAAAAAAAU, v, vlo0);
-        __m512i vhi0 = _mm512_or_si512(_mm512_srli_epi32(v, 16), _mm512_and_si512(v, _mm512_set1_epi32((int)0xFFFF0000U)));
-        __m512i ka = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kA[gc << 4]), loc0A);
-        __m512i kb = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kB[gc << 4]), loc0B);
-        v = split_afft16_mask_xor_epi16(v, 0x55555555U, v, split_gf216_mul_kAB(ka, kb, vhi0));
+            __m512i vlo0 = _mm512_or_si512(_mm512_and_si512(v, _mm512_set1_epi32(0x0000FFFF)), _mm512_slli_epi32(v, 16));
+            v = split_afft16_mask_xor_epi16(v, 0xAAAAAAAAU, v, vlo0);
+            __m512i vhi0 = _mm512_or_si512(_mm512_srli_epi32(v, 16), _mm512_and_si512(v, _mm512_set1_epi32((int)0xFFFF0000U)));
+            tw = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_u8_dup[gc << 4]), loc0U);
+            v = split_afft16_mask_xor_epi16(v, 0x55555555U, v, _mm512_gf2p8mul_epi8(vhi0, tw));
 
-        v = split_afft16_mask_xor_epi16(v, 0xCCCCCCCCU, v, _mm512_permutexvar_epi32(p1_lo, v));
-        ka = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kA[gc << 3]), loc1A);
-        kb = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kB[gc << 3]), loc1B);
-        v = split_afft16_mask_xor_epi16(v, 0x33333333U, v, split_gf216_mul_kAB(ka, kb, _mm512_permutexvar_epi32(p1_hi, v)));
+            v = split_afft16_mask_xor_epi16(v, 0xCCCCCCCCU, v, _mm512_permutexvar_epi32(p1_lo, v));
+            tw = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_u8_dup[gc << 3]), loc1U);
+            v = split_afft16_mask_xor_epi16(v, 0x33333333U, v, _mm512_gf2p8mul_epi8(_mm512_permutexvar_epi32(p1_hi, v), tw));
 
-        v = split_afft16_mask_xor_epi16(v, 0xF0F0F0F0U, v, _mm512_permutexvar_epi64(p2_lo, v));
-        ka = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kA[gc << 2]), loc2A);
-        kb = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kB[gc << 2]), loc2B);
-        v = split_afft16_mask_xor_epi16(v, 0x0F0F0F0FU, v, split_gf216_mul_kAB(ka, kb, _mm512_permutexvar_epi64(p2_hi, v)));
+            v = split_afft16_mask_xor_epi16(v, 0xF0F0F0F0U, v, _mm512_permutexvar_epi64(p2_lo, v));
+            tw = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_u8_dup[gc << 2]), loc2U);
+            v = split_afft16_mask_xor_epi16(v, 0x0F0F0F0FU, v, _mm512_gf2p8mul_epi8(_mm512_permutexvar_epi64(p2_hi, v), tw));
 
-        v = split_afft16_mask_xor_epi16(v, 0xFF00FF00U, v, _mm512_permutexvar_epi64(p3_lo, v));
-        ka = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kA[gc << 1]), loc3A);
-        kb = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kB[gc << 1]), loc3B);
-        v = split_afft16_mask_xor_epi16(v, 0x00FF00FFU, v, split_gf216_mul_kAB(ka, kb, _mm512_permutexvar_epi64(p3_hi, v)));
+            v = split_afft16_mask_xor_epi16(v, 0xFF00FF00U, v, _mm512_permutexvar_epi64(p3_lo, v));
+            tw = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_u8_dup[gc << 1]), loc3U);
+            v = split_afft16_mask_xor_epi16(v, 0x00FF00FFU, v, _mm512_gf2p8mul_epi8(_mm512_permutexvar_epi64(p3_hi, v), tw));
 
-        v = split_afft16_mask_xor_epi16(v, 0xFFFF0000U, v, _mm512_permutexvar_epi64(p4_lo, v));
-        ka = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kA[gc]), loc4A);
-        kb = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kB[gc]), loc4B);
-        v = split_afft16_mask_xor_epi16(v, 0x0000FFFFU, v, split_gf216_mul_kAB(ka, kb, _mm512_permutexvar_epi64(p4_hi, v)));
+            v = split_afft16_mask_xor_epi16(v, 0xFFFF0000U, v, _mm512_permutexvar_epi64(p4_lo, v));
+            if (gc != 0) {
+                tw = _mm512_set1_epi16((short)g_split_afft16.tw_u8_dup[gc]);
+                v = split_afft16_mask_xor_epi16(v, 0x0000FFFFU, v, _mm512_gf2p8mul_epi8(_mm512_permutexvar_epi64(p4_hi, v), tw));
+            }
 
-        _mm512_storeu_si512(a + c * 32, v);
+            _mm512_storeu_si512(a + c * 32, v);
+        }
+    }
+    if (c < nchunks) {
+        const __m512i loc4A = _mm512_loadu_si512(g_split_afft16.local_kA[4]);
+        const __m512i loc4B = _mm512_loadu_si512(g_split_afft16.local_kB[4]);
+        const __m512i loc3A = _mm512_loadu_si512(g_split_afft16.local_kA[3]);
+        const __m512i loc3B = _mm512_loadu_si512(g_split_afft16.local_kB[3]);
+        const __m512i loc2A = _mm512_loadu_si512(g_split_afft16.local_kA[2]);
+        const __m512i loc2B = _mm512_loadu_si512(g_split_afft16.local_kB[2]);
+        const __m512i loc1A = _mm512_loadu_si512(g_split_afft16.local_kA[1]);
+        const __m512i loc1B = _mm512_loadu_si512(g_split_afft16.local_kB[1]);
+        const __m512i loc0A = _mm512_loadu_si512(g_split_afft16.local_kA[0]);
+        const __m512i loc0B = _mm512_loadu_si512(g_split_afft16.local_kB[0]);
+        for (; c < nchunks; c++) {
+            size_t gc = c_off + c;
+            __m512i v = _mm512_loadu_si512(a + c * 32);
+
+            __m512i vlo0 = _mm512_or_si512(_mm512_and_si512(v, _mm512_set1_epi32(0x0000FFFF)), _mm512_slli_epi32(v, 16));
+            v = split_afft16_mask_xor_epi16(v, 0xAAAAAAAAU, v, vlo0);
+            __m512i vhi0 = _mm512_or_si512(_mm512_srli_epi32(v, 16), _mm512_and_si512(v, _mm512_set1_epi32((int)0xFFFF0000U)));
+            __m512i ka = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kA[gc << 4]), loc0A);
+            __m512i kb = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kB[gc << 4]), loc0B);
+            v = split_afft16_mask_xor_epi16(v, 0x55555555U, v, split_gf216_mul_kAB(ka, kb, vhi0));
+
+            v = split_afft16_mask_xor_epi16(v, 0xCCCCCCCCU, v, _mm512_permutexvar_epi32(p1_lo, v));
+            ka = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kA[gc << 3]), loc1A);
+            kb = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kB[gc << 3]), loc1B);
+            v = split_afft16_mask_xor_epi16(v, 0x33333333U, v, split_gf216_mul_kAB(ka, kb, _mm512_permutexvar_epi32(p1_hi, v)));
+
+            v = split_afft16_mask_xor_epi16(v, 0xF0F0F0F0U, v, _mm512_permutexvar_epi64(p2_lo, v));
+            ka = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kA[gc << 2]), loc2A);
+            kb = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kB[gc << 2]), loc2B);
+            v = split_afft16_mask_xor_epi16(v, 0x0F0F0F0FU, v, split_gf216_mul_kAB(ka, kb, _mm512_permutexvar_epi64(p2_hi, v)));
+
+            v = split_afft16_mask_xor_epi16(v, 0xFF00FF00U, v, _mm512_permutexvar_epi64(p3_lo, v));
+            ka = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kA[gc << 1]), loc3A);
+            kb = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kB[gc << 1]), loc3B);
+            v = split_afft16_mask_xor_epi16(v, 0x00FF00FFU, v, split_gf216_mul_kAB(ka, kb, _mm512_permutexvar_epi64(p3_hi, v)));
+
+            v = split_afft16_mask_xor_epi16(v, 0xFFFF0000U, v, _mm512_permutexvar_epi64(p4_lo, v));
+            ka = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kA[gc]), loc4A);
+            kb = _mm512_xor_si512(_mm512_set1_epi16((short)g_split_afft16.tw_kB[gc]), loc4B);
+            v = split_afft16_mask_xor_epi16(v, 0x0000FFFFU, v, split_gf216_mul_kAB(ka, kb, _mm512_permutexvar_epi64(p4_hi, v)));
+
+            _mm512_storeu_si512(a + c * 32, v);
+        }
     }
 
     int s = 5;
@@ -1565,11 +1833,13 @@ static void split_afft16_butterflies_inv(uint16_t *a, int r, size_t b_base)
         for (size_t b = b_start; b < nblks; b++) {
             size_t gb = b_off + b;
             uint16_t *p0 = a + (2 * b) * half, *p1 = p0 + half;
-            __m512i vkA = _mm512_set1_epi16((short)g_split_afft16.tw_kA[gb]);
-            __m512i vkB = _mm512_set1_epi16((short)g_split_afft16.tw_kB[gb]);
             __m512i f0 = _mm512_loadu_si512(p0);
             __m512i c1 = _mm512_xor_si512(f0, _mm512_loadu_si512(p1));
-            _mm512_storeu_si512(p0, _mm512_xor_si512(f0, split_gf216_mul_kAB(vkA, vkB, c1)));
+            __m512i prod = (gb < 128)
+                ? _mm512_gf2p8mul_epi8(c1, _mm512_set1_epi16((short)g_split_afft16.tw_u8_dup[gb]))
+                : split_gf216_mul_kAB(_mm512_set1_epi16((short)g_split_afft16.tw_kA[gb]),
+                                      _mm512_set1_epi16((short)g_split_afft16.tw_kB[gb]), c1);
+            _mm512_storeu_si512(p0, _mm512_xor_si512(f0, prod));
             _mm512_storeu_si512(p1, c1);
         }
         s = 6;
@@ -1581,24 +1851,43 @@ static void split_afft16_butterflies_inv(uint16_t *a, int r, size_t b_base)
         for (size_t b = 0; b < nblks; b++) {
             size_t gb = b_off + b;
             uint16_t *p0 = a + (4 * b) * q, *p1 = p0 + q, *p2 = p0 + 2 * q, *p3 = p0 + 3 * q;
-            __m512i vkA1 = _mm512_set1_epi16((short)g_split_afft16.tw_kA[2 * gb + 1]);
-            __m512i vkB1 = _mm512_set1_epi16((short)g_split_afft16.tw_kB[2 * gb + 1]);
             if (gb == 0) {
+                __m512i vtw1 = _mm512_set1_epi16((short)g_split_afft16.tw_u8_dup[1]);
                 for (size_t j = 0; j < q; j += 32) {
                     __m512i t0 = _mm512_loadu_si512(p0 + j);
                     __m512i t1 = _mm512_xor_si512(t0, _mm512_loadu_si512(p1 + j));
                     __m512i y2 = _mm512_loadu_si512(p2 + j);
                     __m512i u3 = _mm512_xor_si512(y2, _mm512_loadu_si512(p3 + j));
-                    __m512i u2 = _mm512_xor_si512(y2, split_gf216_mul_kAB(vkA1, vkB1, u3));
+                    __m512i u2 = _mm512_xor_si512(y2, _mm512_gf2p8mul_epi8(u3, vtw1));
                     _mm512_storeu_si512(p1 + j, t1);
                     _mm512_storeu_si512(p2 + j, _mm512_xor_si512(t0, u2));
                     _mm512_storeu_si512(p3 + j, _mm512_xor_si512(t1, u3));
+                }
+            } else if (gb < 64) {
+                __m512i vtw  = _mm512_set1_epi16((short)g_split_afft16.tw_u8_dup[gb]);
+                __m512i vtw0 = _mm512_set1_epi16((short)g_split_afft16.tw_u8_dup[2 * gb]);
+                __m512i vtw1 = _mm512_set1_epi16((short)g_split_afft16.tw_u8_dup[2 * gb + 1]);
+                for (size_t j = 0; j < q; j += 32) {
+                    __m512i y0 = _mm512_loadu_si512(p0 + j);
+                    __m512i t1 = _mm512_xor_si512(y0, _mm512_loadu_si512(p1 + j));
+                    __m512i t0 = _mm512_xor_si512(y0, _mm512_gf2p8mul_epi8(t1, vtw0));
+                    __m512i y2 = _mm512_loadu_si512(p2 + j);
+                    __m512i u3 = _mm512_xor_si512(y2, _mm512_loadu_si512(p3 + j));
+                    __m512i u2 = _mm512_xor_si512(y2, _mm512_gf2p8mul_epi8(u3, vtw1));
+                    __m512i v2 = _mm512_xor_si512(t0, u2);
+                    __m512i v3 = _mm512_xor_si512(t1, u3);
+                    _mm512_storeu_si512(p0 + j, _mm512_xor_si512(t0, _mm512_gf2p8mul_epi8(v2, vtw)));
+                    _mm512_storeu_si512(p1 + j, _mm512_xor_si512(t1, _mm512_gf2p8mul_epi8(v3, vtw)));
+                    _mm512_storeu_si512(p2 + j, v2);
+                    _mm512_storeu_si512(p3 + j, v3);
                 }
             } else {
                 __m512i vkA = _mm512_set1_epi16((short)g_split_afft16.tw_kA[gb]);
                 __m512i vkB = _mm512_set1_epi16((short)g_split_afft16.tw_kB[gb]);
                 __m512i vkA0 = _mm512_set1_epi16((short)g_split_afft16.tw_kA[2 * gb]);
                 __m512i vkB0 = _mm512_set1_epi16((short)g_split_afft16.tw_kB[2 * gb]);
+                __m512i vkA1 = _mm512_set1_epi16((short)g_split_afft16.tw_kA[2 * gb + 1]);
+                __m512i vkB1 = _mm512_set1_epi16((short)g_split_afft16.tw_kB[2 * gb + 1]);
                 for (size_t j = 0; j < q; j += 32) {
                     __m512i y0 = _mm512_loadu_si512(p0 + j);
                     __m512i t1 = _mm512_xor_si512(y0, _mm512_loadu_si512(p1 + j));
@@ -1868,6 +2157,59 @@ static inline void split_afft16_fwd(uint16_t *a, int r)
 
 static inline void split_afft16_fwd_halfzero(uint16_t *a, int r)
 {
+#if SPLIT_AFFT16_USE_GFNI
+    if (r == 5) {
+        static const uint16_t pA1_arr[32] = {
+            0,0, 8,9,10,11,12,13, 14,15, 0,0,0,0,0,0,
+            16,16, 24,25,26,27,28,29, 30,31, 16,16,16,16,16,16};
+        static const uint16_t pA2_arr[32] = {
+            0,0, 14,15, 0,0,0,0,0,0,0,0,0,0,0,0,
+            16,16, 30,31, 16,16,16,16,16,16,16,16,16,16,16,16};
+        static const uint16_t pB1_arr[32] = {
+            0, 4,5,6, 7, 0,0,0,  8, 12,13,14, 15, 8,8,8,
+            16, 20,21,22, 23, 16,16,16,  24, 28,29,30, 31, 24,24,24};
+        static const uint16_t pB2_arr[32] = {
+            0, 7, 0,0,0,0,0,0,  8, 15, 8,8,8,8,8,8,
+            16, 23, 16,16,16,16,16,16,  24, 31, 24,24,24,24,24,24};
+        static const uint16_t pC1_arr[32] = {
+            0,0,3,0, 4,4,7,4, 8,8,11,8, 12,12,15,12,
+            16,16,19,16, 20,20,23,20, 24,24,27,24, 28,28,31,28};
+        static const uint16_t pC2_arr[32] = {
+            0,2,0,0, 4,6,4,4, 8,10,8,8, 12,14,12,12,
+            16,18,16,16, 20,22,20,20, 24,26,24,24, 28,30,28,28};
+        const __m512i pD1 = _mm512_setr_epi64(0, 0, 3, 3,  4, 4, 7, 7);
+        const __m512i pD2 = _mm512_setr_epi64(0, 2, 2, 2,  4, 6, 6, 6);
+        const __m512i p3_hi = _mm512_setr_epi64(2, 3, 2, 3, 6, 7, 6, 7);
+        const __m512i p2_hi = _mm512_setr_epi64(1, 1, 3, 3, 5, 5, 7, 7);
+        const __m512i p1_hi = _mm512_setr_epi32(1, 1, 3, 3, 5, 5, 7, 7, 9, 9, 11, 11, 13, 13, 15, 15);
+        const __m512i p3_lo = _mm512_setr_epi64(0, 1, 0, 1, 4, 5, 4, 5);
+        const __m512i p2_lo = _mm512_setr_epi64(0, 0, 2, 2, 4, 4, 6, 6);
+        const __m512i p1_lo = _mm512_setr_epi32(0, 0, 2, 2, 4, 4, 6, 6, 8, 8, 10, 10, 12, 12, 14, 14);
+
+        __m512i v = _mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i *)a));
+        v = split_afft16_mask_xor_epi16(v, 0x03FC03FCU, v, _mm512_permutexvar_epi16(_mm512_loadu_si512(pA1_arr), v));
+        v = split_afft16_mask_xor_epi16(v, 0x000C000CU, v, _mm512_permutexvar_epi16(_mm512_loadu_si512(pA2_arr), v));
+        v = split_afft16_mask_xor_epi16(v, 0x1E1E1E1EU, v, _mm512_permutexvar_epi16(_mm512_loadu_si512(pB1_arr), v));
+        v = split_afft16_mask_xor_epi16(v, 0x02020202U, v, _mm512_permutexvar_epi16(_mm512_loadu_si512(pB2_arr), v));
+        v = split_afft16_mask_xor_epi16(v, 0x44444444U, v, _mm512_permutexvar_epi16(_mm512_loadu_si512(pC1_arr), v));
+        v = split_afft16_mask_xor_epi16(v, 0x22222222U, v, _mm512_permutexvar_epi16(_mm512_loadu_si512(pC2_arr), v));
+        v = split_afft16_mask_xor_epi16(v, 0x0F000F00U, v, _mm512_permutexvar_epi64(pD1, v));
+        v = split_afft16_mask_xor_epi16(v, 0x00F000F0U, v, _mm512_permutexvar_epi64(pD2, v));
+
+        __m512i prod = _mm512_gf2p8mul_epi8(_mm512_permutexvar_epi64(p3_hi, v), _mm512_loadu_si512(g_split_afft16.local_u8_dup[3]));
+        v = _mm512_xor_si512(v, split_afft16_mask_xor_epi16(prod, 0xFF00FF00U, prod, _mm512_permutexvar_epi64(p3_lo, v)));
+        prod = _mm512_gf2p8mul_epi8(_mm512_permutexvar_epi64(p2_hi, v), _mm512_loadu_si512(g_split_afft16.local_u8_dup[2]));
+        v = _mm512_xor_si512(v, split_afft16_mask_xor_epi16(prod, 0xF0F0F0F0U, prod, _mm512_permutexvar_epi64(p2_lo, v)));
+        prod = _mm512_gf2p8mul_epi8(_mm512_permutexvar_epi32(p1_hi, v), _mm512_loadu_si512(g_split_afft16.local_u8_dup[1]));
+        v = _mm512_xor_si512(v, split_afft16_mask_xor_epi16(prod, 0xCCCCCCCCU, prod, _mm512_permutexvar_epi32(p1_lo, v)));
+        __m512i vlo0 = _mm512_or_si512(_mm512_and_si512(v, _mm512_set1_epi32(0x0000FFFF)), _mm512_slli_epi32(v, 16));
+        __m512i vhi0 = _mm512_or_si512(_mm512_srli_epi32(v, 16), _mm512_and_si512(v, _mm512_set1_epi32((int)0xFFFF0000U)));
+        prod = _mm512_gf2p8mul_epi8(vhi0, _mm512_loadu_si512(g_split_afft16.local_u8_dup[0]));
+        v = _mm512_xor_si512(v, split_afft16_mask_xor_epi16(prod, 0xAAAAAAAAU, prod, vlo0));
+        _mm512_storeu_si512(a, v);
+        return;
+    }
+#endif
     if (r <= 5) {
         split_afft16_fwd(a, r);
         return;
@@ -1881,6 +2223,74 @@ static inline void split_afft16_fwd_halfzero(uint16_t *a, int r)
 
 static inline void split_afft16_inv(uint16_t *a, int r)
 {
+#if SPLIT_AFFT16_USE_GFNI
+    if (r == 5) {
+        static const uint16_t pA1_arr[32] = {
+            0,0, 8,9,10,11,12,13, 14,15, 0,0,0,0,0,0,
+            16,16, 24,25,26,27,28,29, 30,31, 16,16,16,16,16,16};
+        static const uint16_t pA2_arr[32] = {
+            0,0, 14,15, 0,0,0,0,0,0,0,0,0,0,0,0,
+            16,16, 30,31, 16,16,16,16,16,16,16,16,16,16,16,16};
+        static const uint16_t pB1_arr[32] = {
+            0, 4,5,6, 7, 0,0,0,  8, 12,13,14, 15, 8,8,8,
+            16, 20,21,22, 23, 16,16,16,  24, 28,29,30, 31, 24,24,24};
+        static const uint16_t pB2_arr[32] = {
+            0, 7, 0,0,0,0,0,0,  8, 15, 8,8,8,8,8,8,
+            16, 23, 16,16,16,16,16,16,  24, 31, 24,24,24,24,24,24};
+        static const uint16_t pC1_arr[32] = {
+            0,0,3,0, 4,4,7,4, 8,8,11,8, 12,12,15,12,
+            16,16,19,16, 20,20,23,20, 24,24,27,24, 28,28,31,28};
+        static const uint16_t pC2_arr[32] = {
+            0,2,0,0, 4,6,4,4, 8,10,8,8, 12,14,12,12,
+            16,18,16,16, 20,22,20,20, 24,26,24,24, 28,30,28,28};
+        static const uint16_t p32_1[32] = {
+            0, 16,17,18,19,20,21,22,23,24,25,26,27,28,29,30, 31, 17,18,19,20,21,22,23,24,25,26,27,28,29,30,31};
+        static const uint16_t p32_2[32] = {
+            0, 31, 0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
+        const __m512i pD1 = _mm512_setr_epi64(0, 0, 3, 3,  4, 4, 7, 7);
+        const __m512i pD2 = _mm512_setr_epi64(0, 2, 2, 2,  4, 6, 6, 6);
+        const __m512i p3_hi = _mm512_setr_epi64(2, 3, 2, 3, 6, 7, 6, 7);
+        const __m512i p2_hi = _mm512_setr_epi64(1, 1, 3, 3, 5, 5, 7, 7);
+        const __m512i p1_hi = _mm512_setr_epi32(1, 1, 3, 3, 5, 5, 7, 7, 9, 9, 11, 11, 13, 13, 15, 15);
+        const __m512i p4_lo = _mm512_setr_epi64(0, 1, 2, 3, 0, 1, 2, 3);
+        const __m512i p3_lo = _mm512_setr_epi64(0, 1, 0, 1, 4, 5, 4, 5);
+        const __m512i p2_lo = _mm512_setr_epi64(0, 0, 2, 2, 4, 4, 6, 6);
+        const __m512i p1_lo = _mm512_setr_epi32(0, 0, 2, 2, 4, 4, 6, 6, 8, 8, 10, 10, 12, 12, 14, 14);
+
+        __m512i v = _mm512_loadu_si512(a);
+        __m512i vlo0 = _mm512_or_si512(_mm512_and_si512(v, _mm512_set1_epi32(0x0000FFFF)), _mm512_slli_epi32(v, 16));
+        v = split_afft16_mask_xor_epi16(v, 0xAAAAAAAAU, v, vlo0);
+        __m512i vhi0 = _mm512_or_si512(_mm512_srli_epi32(v, 16), _mm512_and_si512(v, _mm512_set1_epi32((int)0xFFFF0000U)));
+        v = split_afft16_mask_xor_epi16(v, 0x55555555U, v, _mm512_gf2p8mul_epi8(vhi0, _mm512_loadu_si512(g_split_afft16.local_u8_dup[0])));
+        v = split_afft16_mask_xor_epi16(v, 0xCCCCCCCCU, v, _mm512_permutexvar_epi32(p1_lo, v));
+        v = split_afft16_mask_xor_epi16(v, 0x33333333U, v, _mm512_gf2p8mul_epi8(_mm512_permutexvar_epi32(p1_hi, v), _mm512_loadu_si512(g_split_afft16.local_u8_dup[1])));
+        v = split_afft16_mask_xor_epi16(v, 0xF0F0F0F0U, v, _mm512_permutexvar_epi64(p2_lo, v));
+        v = split_afft16_mask_xor_epi16(v, 0x0F0F0F0FU, v, _mm512_gf2p8mul_epi8(_mm512_permutexvar_epi64(p2_hi, v), _mm512_loadu_si512(g_split_afft16.local_u8_dup[2])));
+        v = split_afft16_mask_xor_epi16(v, 0xFF00FF00U, v, _mm512_permutexvar_epi64(p3_lo, v));
+        v = split_afft16_mask_xor_epi16(v, 0x00FF00FFU, v, _mm512_gf2p8mul_epi8(_mm512_permutexvar_epi64(p3_hi, v), _mm512_loadu_si512(g_split_afft16.local_u8_dup[3])));
+        v = split_afft16_mask_xor_epi16(v, 0xFFFF0000U, v, _mm512_permutexvar_epi64(p4_lo, v));
+
+        const __m512i pA1 = _mm512_loadu_si512(pA1_arr);
+        const __m512i pB1 = _mm512_loadu_si512(pB1_arr);
+        const __m512i vp32_1 = _mm512_loadu_si512(p32_1);
+        v = split_afft16_mask_xor_epi16(v, 0x00F000F0U, v, _mm512_permutexvar_epi64(pD2, v));
+        v = split_afft16_mask_xor_epi16(v, 0x0F000F00U, v, _mm512_permutexvar_epi64(pD1, v));
+        v = split_afft16_mask_xor_epi16(v, 0x22222222U, v, _mm512_permutexvar_epi16(_mm512_loadu_si512(pC2_arr), v));
+        v = split_afft16_mask_xor_epi16(v, 0x44444444U, v, _mm512_permutexvar_epi16(_mm512_loadu_si512(pC1_arr), v));
+        v = split_afft16_mask_xor_epi16(v, 0x10101010U, v, _mm512_permutexvar_epi16(pB1, v));
+        v = split_afft16_mask_xor_epi16(v, 0x02020202U, v, _mm512_permutexvar_epi16(_mm512_loadu_si512(pB2_arr), v));
+        v = split_afft16_mask_xor_epi16(v, 0x0E0E0E0EU, v, _mm512_permutexvar_epi16(pB1, v));
+        v = split_afft16_mask_xor_epi16(v, 0x03000300U, v, _mm512_permutexvar_epi16(pA1, v));
+        v = split_afft16_mask_xor_epi16(v, 0x000C000CU, v, _mm512_permutexvar_epi16(_mm512_loadu_si512(pA2_arr), v));
+        v = split_afft16_mask_xor_epi16(v, 0x00FC00FCU, v, _mm512_permutexvar_epi16(pA1, v));
+
+        v = split_afft16_mask_xor_epi16(v, 0x00010000U, v, _mm512_permutexvar_epi16(vp32_1, v));
+        v = split_afft16_mask_xor_epi16(v, 0x00000002U, v, _mm512_permutexvar_epi16(_mm512_loadu_si512(p32_2), v));
+        v = split_afft16_mask_xor_epi16(v, 0x0000FFFEU, v, _mm512_permutexvar_epi16(vp32_1, v));
+        _mm512_storeu_si512(a, v);
+        return;
+    }
+#endif
     split_afft16_butterflies_inv(a, r, 0);
     split_afft16_cantor_to_monomial(a, (size_t)1 << r);
 }

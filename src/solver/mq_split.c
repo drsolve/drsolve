@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "mq_split.h"
 #include "mq_flag.h"
 
@@ -8,9 +11,49 @@
 #ifdef _OPENMP
 #include <omp.h>
 #endif
-#if defined(__AVX512F__) && defined(__AVX512DQ__) && defined(__AVX512IFMA__)
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
 #include <immintrin.h>
 #define SPLIT_HAVE_AVX512_IFMA 1
+#if !defined(__AVX512IFMA__)
+/* AVX-512F/DQ compatibility shim for pre-IceLake CPUs (e.g. Skylake-SP / Cascade Lake):
+ * exact 52x52 -> 104-bit unsigned multiply-accumulate via 26-bit split vpmuludq. */
+static inline __attribute__((always_inline)) __m512i
+split_emu_madd52lo_epu64(__m512i c, __m512i a, __m512i b)
+{
+    const __m512i m26 = _mm512_set1_epi64(0x3FFFFFFULL);
+    const __m512i m52 = _mm512_set1_epi64((1ULL << 52) - 1ULL);
+    __m512i a0 = _mm512_and_si512(a, m26);
+    __m512i a1 = _mm512_and_si512(_mm512_srli_epi64(a, 26), m26);
+    __m512i b0 = _mm512_and_si512(b, m26);
+    __m512i b1 = _mm512_and_si512(_mm512_srli_epi64(b, 26), m26);
+    __m512i p00 = _mm512_mul_epu32(a0, b0);
+    __m512i mid = _mm512_add_epi64(_mm512_mul_epu32(a0, b1), _mm512_mul_epu32(a1, b0));
+    __m512i lo52 = _mm512_and_si512(_mm512_add_epi64(p00, _mm512_slli_epi64(mid, 26)), m52);
+    return _mm512_add_epi64(c, lo52);
+}
+
+static inline __attribute__((always_inline)) __m512i
+split_emu_madd52hi_epu64(__m512i c, __m512i a, __m512i b)
+{
+    const __m512i m26 = _mm512_set1_epi64(0x3FFFFFFULL);
+    __m512i a0 = _mm512_and_si512(a, m26);
+    __m512i a1 = _mm512_and_si512(_mm512_srli_epi64(a, 26), m26);
+    __m512i b0 = _mm512_and_si512(b, m26);
+    __m512i b1 = _mm512_and_si512(_mm512_srli_epi64(b, 26), m26);
+    __m512i p00 = _mm512_mul_epu32(a0, b0);
+    __m512i mid = _mm512_add_epi64(_mm512_mul_epu32(a0, b1), _mm512_mul_epu32(a1, b0));
+    __m512i p11 = _mm512_mul_epu32(a1, b1);
+    __m512i sum_lo = _mm512_add_epi64(p00, _mm512_slli_epi64(_mm512_and_si512(mid, m26), 26));
+    __m512i hi52 = _mm512_add_epi64(p11,
+        _mm512_add_epi64(_mm512_srli_epi64(mid, 26), _mm512_srli_epi64(sum_lo, 52)));
+    return _mm512_add_epi64(c, hi52);
+}
+
+#undef _mm512_madd52lo_epu64
+#undef _mm512_madd52hi_epu64
+#define _mm512_madd52lo_epu64(c, a, b) split_emu_madd52lo_epu64((c), (a), (b))
+#define _mm512_madd52hi_epu64(c, a, b) split_emu_madd52hi_epu64((c), (a), (b))
+#endif
 #else
 #define SPLIT_HAVE_AVX512_IFMA 0
 #endif
@@ -3737,5 +3780,74 @@ dr_mq_split_status dr_mq_split_find_root(ulong *root,
     split_qsys_clear(&S);
     return st;
 }
+
+#if defined(__linux__)
+#include <stdio.h>
+#include <sched.h>
+#include <pthread.h>
+
+typedef struct {
+    int n_phys;
+    int cpu_ids[256];
+    int can_pin;
+    cpu_set_t saved_mask;
+} split_phys_cores_t;
+
+static void split_detect_phys_cores(split_phys_cores_t *pc)
+{
+    memset(pc, 0, sizeof(*pc));
+    CPU_ZERO(&pc->saved_mask);
+    if (sched_getaffinity(0, sizeof(pc->saved_mask), &pc->saved_mask) != 0)
+        return;
+
+    int n_allowed = CPU_COUNT(&pc->saved_mask);
+    if (n_allowed <= 1)
+        return;
+
+    uint8_t leader_seen[1024];
+    memset(leader_seen, 0, sizeof(leader_seen));
+
+    for (int cpu = 0; cpu < 1024 && cpu < CPU_SETSIZE && pc->n_phys < 256; cpu++) {
+        if (!CPU_ISSET(cpu, &pc->saved_mask))
+            continue;
+        int leader = cpu;
+        char path[128];
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", cpu);
+        FILE *fp = fopen(path, "r");
+        if (fp) {
+            int parsed = -1;
+            if (fscanf(fp, "%d", &parsed) == 1 && parsed >= 0 && parsed < 1024)
+                leader = parsed;
+            fclose(fp);
+        }
+        if (!leader_seen[leader]) {
+            leader_seen[leader] = 1;
+            pc->cpu_ids[pc->n_phys++] = cpu;
+        }
+    }
+    pc->can_pin = (pc->n_phys >= 2 && n_allowed > pc->n_phys);
+}
+
+static inline void split_pin_worker_thread(const split_phys_cores_t *pc, int tid)
+{
+    if (pc && pc->can_pin && tid >= 0 && tid < pc->n_phys) {
+        cpu_set_t cset;
+        CPU_ZERO(&cset);
+        CPU_SET(pc->cpu_ids[tid], &cset);
+        pthread_setaffinity_np(pthread_self(), sizeof(cset), &cset);
+    }
+}
+
+static inline void split_restore_worker_thread(const split_phys_cores_t *pc)
+{
+    if (pc && pc->can_pin)
+        pthread_setaffinity_np(pthread_self(), sizeof(pc->saved_mask), &pc->saved_mask);
+}
+#else
+typedef struct { int n_phys; int can_pin; } split_phys_cores_t;
+static inline void split_detect_phys_cores(split_phys_cores_t *pc) { pc->n_phys = 0; pc->can_pin = 0; }
+static inline void split_pin_worker_thread(const split_phys_cores_t *pc, int tid) { (void)pc; (void)tid; }
+static inline void split_restore_worker_thread(const split_phys_cores_t *pc) { (void)pc; }
+#endif
 
 #include "mq_split_gf2n.h"
