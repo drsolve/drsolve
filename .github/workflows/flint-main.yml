@@ -71,7 +71,11 @@ jobs:
               --with-gmp="$(brew --prefix gmp)" --with-mpfr="$(brew --prefix mpfr)"
             jobs=$(sysctl -n hw.ncpu)
           else
-            ./configure --prefix="$prefix" --enable-static --disable-shared
+            extra_flint=()
+            if [[ "$(uname -m)" == x86_64 ]]; then
+              extra_flint+=(--enable-avx2)
+            fi
+            ./configure --prefix="$prefix" --enable-static --disable-shared "${extra_flint[@]}"
             jobs=$(nproc)
           fi
           make -j"$jobs"

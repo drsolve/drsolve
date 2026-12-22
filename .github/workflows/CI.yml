@@ -45,7 +45,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ env.INSTALL_PREFIX }}
-          key: linux-flint-3.6-static-${{ runner.arch }}-v1
+          key: linux-flint-3.6-static-${{ runner.arch }}-v2
 
       - name: Build FLINT 3.6.0 (static)
         if: steps.linux-flint-cache.outputs.cache-hit != 'true'
@@ -53,10 +53,15 @@ jobs:
           git clone --depth=1 --branch flint-3.6 https://github.com/flintlib/flint.git
           cd flint
           ./bootstrap.sh
+          EXTRA_FLINT_FLAGS=()
+          if [ "$(uname -m)" = "x86_64" ]; then
+            EXTRA_FLINT_FLAGS+=(--enable-avx2)
+          fi
           ./configure \
             --prefix="$INSTALL_PREFIX" \
             --enable-static \
-            --disable-shared
+            --disable-shared \
+            "${EXTRA_FLINT_FLAGS[@]}"
           make -j$(nproc)
           make install
 
@@ -65,7 +70,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ${{ env.INSTALL_PREFIX }}
-          key: linux-flint-3.6-static-${{ runner.arch }}-v1
+          key: linux-flint-3.6-static-${{ runner.arch }}-v2
           
       - name: Configure (CMake, static)
         run: |

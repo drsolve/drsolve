@@ -685,6 +685,35 @@ done
 
 # Preprocessor defines
 FLINT_FLAGS="-DHAVE_FLINT"
+printf "checking for FLINT sd_fft symbols... "
+FLINT_SD_FFT_AVAILABLE=no
+cat > build-temp/sd_fft_probe.c << 'EOF'
+#include <flint/flint.h>
+#if !defined(FLINT_HAVE_FFT_SMALL)
+#error FLINT_HAVE_FFT_SMALL not enabled
+#endif
+#include <flint/fft_small.h>
+#include <flint/machine_vectors.h>
+static void (*volatile req[])(void) = {
+    (void (*)(void)) sd_fft_trunc,
+    (void (*)(void)) sd_ifft_trunc,
+    (void (*)(void)) get_default_mpn_ctx,
+    (void (*)(void)) sd_fft_ctx_fit_depth_with_lock
+};
+int main(void) {
+    for (unsigned i = 0; i < sizeof(req) / sizeof(req[0]); ++i)
+        if (!req[i]) return 1;
+    return 0;
+}
+EOF
+if $CC $ARCH_CFLAGS -I"$FLINT_HEADER_DIR" build-temp/sd_fft_probe.c \
+    -L"$FLINT_LIB_PATH" -lflint -lmpfr -lgmp -lm -lpthread \
+    -o build-temp/sd-fft-probe > build-temp/sd-fft-probe.log 2>&1; then
+    FLINT_SD_FFT_AVAILABLE=yes
+else
+    FLINT_FLAGS="$FLINT_FLAGS -DDRSOLVE_NO_FLINT_SD_FFT=1"
+fi
+echo "$FLINT_SD_FFT_AVAILABLE"
 PML_FLAGS=""
 if [ "$PML_AVAILABLE" = "yes" ]; then
     PML_FLAGS="-DHAVE_PML -DPML_HAVE_MACHINE_VECTORS=0"

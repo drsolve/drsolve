@@ -38,6 +38,11 @@ static pthread_mutex_t flag_ntt2d_plan_mutex = PTHREAD_MUTEX_INITIALIZER;
 #endif
 static flag_ntt2d_plan_t g_ntt2d_plan = {0, 0, {0, 0, 0}, 0, 0, 0, NULL, NULL, NULL, NULL};
 
+static inline ulong flag_ntt2d_clog2(ulong x)
+{
+    return (x <= 2) ? (ulong)(x == 2) : (ulong)(FLINT_BITS - flint_clz(x - 1));
+}
+
 static inline uint32_t ntt2d_shoup(uint32_t w, uint32_t p)
 {
     return (uint32_t)(((uint64_t)w << 32) / p);
@@ -128,12 +133,12 @@ static int flag_ntt2d_eligible(ulong prime, slong m, slong degree, slong full_pr
         return 0;
     ulong pm1 = prime - 1;
     ulong max_pow2 = pm1 & (~pm1 + 1);
-    ulong max_Nz = UWORD(1) << FLINT_MAX(4, n_clog2((ulong)(2 * degree - 1)));
+    ulong max_Nz = UWORD(1) << FLINT_MAX(4, flag_ntt2d_clog2((ulong)(2 * degree - 1)));
     ulong max_Nt;
     if (full_prec >= 6 && ((full_prec - 2) & (full_prec - 3)) == 0)
         max_Nt = (ulong)(full_prec - 2) << 1;
     else
-        max_Nt = UWORD(1) << n_clog2((ulong)(2 * full_prec - 1));
+        max_Nt = UWORD(1) << flag_ntt2d_clog2((ulong)(2 * full_prec - 1));
     return (max_Nz <= max_pow2 && max_Nt <= max_pow2 &&
             max_Nz <= (UWORD(1) << 20) && max_Nt <= (UWORD(1) << 20));
 }
@@ -600,7 +605,7 @@ static inline ulong ntt2d_choose_Nt(slong len_a, slong len_b, slong start, slong
     }
     slong valid_end = FLINT_MIN(end, plen_t);
     ulong need_Nt = (ulong)FLINT_MAX(valid_end, plen_t - start);
-    ulong Lt = (need_Nt <= 1) ? 0 : (ulong)n_clog2(need_Nt);
+    ulong Lt = (need_Nt <= 1) ? 0 : flag_ntt2d_clog2(need_Nt);
     *out_Lt = Lt;
     *out_valid_end = valid_end;
     return UWORD(1) << Lt;
@@ -1464,7 +1469,7 @@ static void flag_ntt2d_div_series(fq_nmod_poly_t out, const fq_nmod_poly_t num,
         slong rem = next - k;
         /* Both (den_{<next} * inv_{<k})[k, next) and (inv_{<k} * prod_{<rem})[0, rem)
            share the exact same cyclic Nt = next_pow2(2 * k), reusing finv once! */
-        ulong Lt = (ulong)n_clog2((ulong)(2 * k));
+        ulong Lt = flag_ntt2d_clog2((ulong)(2 * k));
         ulong Nt = UWORD(1) << Lt;
         ulong M = Nt * Nz;
         uint32_t *finv = flag_aligned_alloc(M * sizeof(uint32_t));
@@ -1496,7 +1501,7 @@ static void flag_ntt2d_div_series(fq_nmod_poly_t out, const fq_nmod_poly_t num,
     }
 
     /* Karp-Markstein final step reusing finv across both half-length multiplications! */
-    ulong Lt_k = (ulong)n_clog2((ulong)FLINT_MAX(2, 2 * k - 1));
+    ulong Lt_k = flag_ntt2d_clog2((ulong)FLINT_MAX(2, 2 * k - 1));
     ulong Nt_k = UWORD(1) << Lt_k;
     ulong M_k = Nt_k * Nz;
     uint32_t *finv = flag_aligned_alloc(M_k * sizeof(uint32_t));
@@ -2312,7 +2317,7 @@ static int flag_lift_ntt2d(fq_nmod_poly_struct *x, const ulong *coefficients,
             flag_evaluate_jacobian(jacobian, coefficients, n, m, x, level, needed, ctx);
             /* Both (J_{<needed} * inv_{<r})[r, needed) and (inv_{<r} * def_{<rem})[0, rem)
                share cyclic Nt = next_pow2(2 * r), reusing finv once! */
-            ulong Lt_i = (ulong)n_clog2((ulong)(2 * inverse_order));
+            ulong Lt_i = flag_ntt2d_clog2((ulong)(2 * inverse_order));
             ulong Nt_i = UWORD(1) << Lt_i;
             ulong M_i = Nt_i * Nz;
             uint32_t *finv = flag_aligned_alloc((size_t)square * M_i * sizeof(uint32_t));
@@ -2451,10 +2456,10 @@ static int flag_compute_orbit_factors_ntt2d(nmod_poly_struct *factors,
     int split_tail = (precision >= 5 && ((precision - 1) & (precision - 2)) == 0);
     slong K = split_tail ? (precision - 1) : full_prec;
 
-    ulong Lz = FLINT_MAX(4, (ulong)n_clog2((ulong)stride));
+    ulong Lz = FLINT_MAX(4, flag_ntt2d_clog2((ulong)stride));
     ulong Nz = UWORD(1) << Lz;
-    ulong Lt_max = split_tail ? (ulong)n_clog2((ulong)(2 * K)) :
-        (ulong)n_clog2((ulong)(2 * full_prec - 1));
+    ulong Lt_max = split_tail ? flag_ntt2d_clog2((ulong)(2 * K)) :
+        flag_ntt2d_clog2((ulong)(2 * full_prec - 1));
     ulong need_L = FLINT_MAX(Lz, Lt_max);
     const flag_ntt2d_plan_t *P = flag_ntt2d_get_plan(prime, need_L, ctx->mod);
 

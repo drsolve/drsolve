@@ -3,6 +3,7 @@
 #include "fq_nmod_roots.h"
 
 #include <gmp.h>
+#include <flint/flint.h>
 #include <flint/fmpz.h>
 #include <flint/fq_nmod_mat.h>
 #include <flint/fq_nmod_poly.h>
@@ -23,7 +24,8 @@
 #include <unistd.h>
 #endif
 
-#if defined(__AVX2__) || defined(__ARM_NEON) || defined(_M_ARM64)
+#if defined(FLINT_HAVE_FFT_SMALL) && !defined(DRSOLVE_NO_FLINT_SD_FFT) && \
+    (defined(__AVX2__) || defined(__ARM_NEON) || defined(_M_ARM64))
 #include <flint/fft_small.h>
 #include <flint/machine_vectors.h>
 #define DR_MQ_FLAG_HAVE_SD_FFT 1

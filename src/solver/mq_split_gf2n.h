@@ -8,8 +8,9 @@
  * accelerated with VPCLMULQDQ / PCLMULQDQ carryless polynomial arithmetic.
  */
 
-#if defined(__VPCLMULQDQ__) && defined(__AVX512F__)
+#if defined(__VPCLMULQDQ__) && defined(__PCLMUL__) && defined(__AVX512F__)
 #define SPLIT_HAVE_VPCLMUL 1
+#define SPLIT_HAVE_PCLMUL  1
 #include <immintrin.h>
 #elif defined(__PCLMUL__) && defined(__SSE4_1__)
 #define SPLIT_HAVE_VPCLMUL 0
@@ -6036,11 +6037,13 @@ static void split_gf2n_extract_candidates(const split_gf2n_qsys_t *sq,
 
     slong B_chunk = (Q <= 64) ? 16 : ((n >= 11 && F->has_afft16) ? 128 : ((n >= 10 && F->has_afft16) ? 64 : 32));
     if ((ulong)B_chunk > D) B_chunk = (slong)D;
+#if SPLIT_HAVE_AFFT16 && SPLIT_AFFT16_USE_GFNI
     if (use_gfni_u8 && m > SPLIT_AFFT16_MAX_LEN) {
         size_t L32_cap = (size_t)1 << split_afft16_log2_ceil32((size_t)(2 * m));
         while (B_chunk > 2 && (size_t)B_chunk * (4 * L32_cap) * sizeof(uint16_t) > ((size_t)256 << 20))
             B_chunk >>= 1;
     }
+#endif
 
     size_t poly_bytes = use_gfni_u8 ? (size_t)m_stride : ((size_t)nlimbs_pad * sizeof(uint64_t));
     size_t wave_cap_bytes = (size_t)8 << 20;
@@ -6063,6 +6066,7 @@ static void split_gf2n_extract_candidates(const split_gf2n_qsys_t *sq,
     uint16_t *fft_in = NULL;
     uint16_t *fft_out = NULL;
     if (use_gfni_u8) {
+#if SPLIT_AFFT16_USE_GFNI
         if (B_chunk > 2) {
             if (m > SPLIT_AFFT16_MAX_LEN) {
                 use_afft32_tree = 1;
@@ -6076,6 +6080,7 @@ static void split_gf2n_extract_candidates(const split_gf2n_qsys_t *sq,
                 fft_out = flint_malloc((size_t)wave_branches * (size_t)L_seg_tree * sizeof(uint16_t));
             }
         }
+#endif
     } else if (F->has_afft16 && B_chunk > 4 && m >= 1024 && 2 * m <= SPLIT_AFFT16_MAX_LEN) {
         use_afft_tree = 1;
         r_m_fft = split_afft16_log2_ceil((size_t)(2 * m));

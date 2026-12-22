@@ -571,6 +571,44 @@ if(OpenMP_C_FOUND)
 endif()
 list(APPEND _drsolve_deps ${_sys_libs})
 
+# Verify that FLINT actually exports the fft_small sd_fft symbols before
+# enabling mq_flag's sd_fft backend (FLINT installs fft_small.h even when
+# built without FLINT_HAVE_FFT_SMALL, and future FLINT snapshots may refactor
+# internal sd_fft entry points).
+include(CheckCSourceCompiles)
+include(CMakePushCheckState)
+cmake_push_check_state()
+set(CMAKE_REQUIRED_LIBRARIES FLINT::FLINT ${_sys_libs})
+if(OpenMP_C_FOUND)
+  list(APPEND CMAKE_REQUIRED_LIBRARIES OpenMP::OpenMP_C)
+endif()
+if(CMAKE_CROSSCOMPILING)
+  set(CMAKE_REQUIRED_FLAGS "${CMAKE_C_FLAGS} -msse4.1 -mpclmul")
+elseif(_march_native)
+  set(CMAKE_REQUIRED_FLAGS "${CMAKE_C_FLAGS} -march=native")
+endif()
+unset(DRSOLVE_HAVE_FLINT_SD_FFT CACHE)
+check_c_source_compiles("
+  #include <flint/flint.h>
+  #if !defined(FLINT_HAVE_FFT_SMALL)
+  #error FLINT_HAVE_FFT_SMALL not enabled
+  #endif
+  #include <flint/fft_small.h>
+  #include <flint/machine_vectors.h>
+  static void (*volatile req[])(void) = {
+      (void (*)(void)) sd_fft_trunc,
+      (void (*)(void)) sd_ifft_trunc,
+      (void (*)(void)) get_default_mpn_ctx,
+      (void (*)(void)) sd_fft_ctx_fit_depth_with_lock
+  };
+  int main(void) {
+      for (unsigned i = 0; i < sizeof(req) / sizeof(req[0]); ++i)
+          if (!req[i]) return 1;
+      return 0;
+  }
+" DRSOLVE_HAVE_FLINT_SD_FFT)
+cmake_pop_check_state()
+
 # ============================================================
 # Math source list  (shared between library and exe targets)
 # ============================================================
@@ -601,6 +639,9 @@ set(MATH_INTERNAL_HEADERS
   src/dixon/dixon_gf2n_schur_template.h
   src/field/gf2n_mpoly_sparse.h
   src/mq_fq_coeffs.h
+  src/solver/mq_flag_ntt2d.h
+  src/solver/mq_split_afft16.h
+  src/solver/mq_split_gf2n.h
   src/solver/quotient_byte.h
   src/solver/quotient_gf2n.h
   src/solver/quotient_gf2n_template.h
@@ -658,6 +699,7 @@ set(MATH_SOURCES
   src/solver/fmpq_acb_roots.c
   src/solver/fq_nmod_roots.c
   src/solver/mq_flag.c
+  src/solver/mq_split.c
   src/solver/large_prime_system_solver.c
   src/solver/polynomial_system_solver.c
   src/solver/quotient_solver.c
@@ -674,6 +716,9 @@ function(drsolve_target_common _tgt)
     $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/pml_det>
   )
   target_link_libraries(${_tgt} PUBLIC ${_drsolve_deps})
+  if(NOT DRSOLVE_HAVE_FLINT_SD_FFT)
+    target_compile_definitions(${_tgt} PRIVATE DRSOLVE_NO_FLINT_SD_FFT=1)
+  endif()
   target_compile_options(${_tgt} PRIVATE
     $<$<CONFIG:Release>:-O3>
     $<$<CONFIG:Debug>:-O0 -g>
