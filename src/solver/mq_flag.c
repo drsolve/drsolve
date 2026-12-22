@@ -4405,10 +4405,7 @@ static size_t flag_available_ram_bytes(void)
     return fallback;
 }
 
-#if defined(DRSOLVE_MQ_FLAG_IMPL_SUFFIX) && !defined(DRSOLVE_MQ_FLAG_IS_DISPATCHER)
-static
-#endif
-slong dr_mq_flag_auto_orbit_budget(slong n, ulong prime)
+slong DR_MQ_FLAG_ENTRY(dr_mq_flag_auto_orbit_budget)(slong n, ulong prime)
 {
     if (n <= 2)
         return 1;
@@ -5334,6 +5331,11 @@ dr_mq_flag_status dr_mq_flag_find_root(ulong *root,
     return dr_mq_flag_find_root_adaptive(root, equations, n, ctx, orbit_budget, 0);
 }
 #elif defined(DRSOLVE_MQ_FLAG_IS_DISPATCHER)
+slong dr_mq_flag_auto_orbit_budget(slong n, ulong prime)
+{
+    return dr_mq_flag_auto_orbit_budget_base(n, prime);
+}
+
 extern dr_mq_flag_status dr_mq_flag_find_root_adaptive_avx512(ulong *root,
     const nmod_mpoly_struct *equations, slong n, const nmod_mpoly_ctx_t ctx,
     slong orbit_budget, slong max_retries);
