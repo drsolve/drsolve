@@ -5,6 +5,19 @@
 #include "mq_split.h"
 #include "mq_flag.h"
 
+#if defined(DRSOLVE_X86_64_DISPATCH) && !defined(DRSOLVE_MQ_SPLIT_IMPL_SUFFIX)
+#define DRSOLVE_MQ_SPLIT_IS_DISPATCHER 1
+#define DRSOLVE_MQ_SPLIT_IMPL_SUFFIX _base
+#endif
+
+#ifdef DRSOLVE_MQ_SPLIT_IMPL_SUFFIX
+#define DR_MQ_SPLIT_CAT2(a, b) a##b
+#define DR_MQ_SPLIT_CAT(a, b)  DR_MQ_SPLIT_CAT2(a, b)
+#define DR_MQ_SPLIT_ENTRY(fn)  __attribute__((noinline)) DR_MQ_SPLIT_CAT(fn, DRSOLVE_MQ_SPLIT_IMPL_SUFFIX)
+#else
+#define DR_MQ_SPLIT_ENTRY(fn)  fn
+#endif
+
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
@@ -3744,7 +3757,7 @@ static dr_mq_split_status split_solve_recursive(ulong *root, const split_qsys_t 
     return DR_MQ_SPLIT_NO_ROOT;
 }
 
-dr_mq_split_status dr_mq_split_find_root(ulong *root,
+dr_mq_split_status DR_MQ_SPLIT_ENTRY(dr_mq_split_find_root)(ulong *root,
     const nmod_mpoly_struct *equations, slong n, const nmod_mpoly_ctx_t ctx)
 {
     if (!root || !equations || n <= 0 || ctx->minfo->nvars != n)
@@ -3851,3 +3864,86 @@ static inline void split_restore_worker_thread(const split_phys_cores_t *pc) { (
 #endif
 
 #include "mq_split_gf2n.h"
+
+#if defined(DRSOLVE_MQ_SPLIT_IS_DISPATCHER)
+extern dr_mq_split_status dr_mq_split_find_root_avx512_bw(ulong *root,
+    const nmod_mpoly_struct *equations, slong n, const nmod_mpoly_ctx_t ctx);
+extern dr_mq_split_status dr_mq_split_find_root_avx512_gfni(ulong *root,
+    const nmod_mpoly_struct *equations, slong n, const nmod_mpoly_ctx_t ctx);
+extern dr_mq_split_status dr_mq_split_find_root_gf2n_avx512_bw(fq_nmod_struct *root,
+    const fq_nmod_mpoly_struct *equations, slong n,
+    const fq_nmod_mpoly_ctx_t mctx);
+extern dr_mq_split_status dr_mq_split_find_root_gf2n_avx512_gfni(fq_nmod_struct *root,
+    const fq_nmod_mpoly_struct *equations, slong n,
+    const fq_nmod_mpoly_ctx_t mctx);
+
+static int dr_mq_split_runtime_tier(void)
+{
+    static int cached = -1;
+    int t = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (t >= 0)
+        return t;
+    __builtin_cpu_init();
+    if (__builtin_cpu_supports("avx512f") &&
+        __builtin_cpu_supports("avx512dq") &&
+        __builtin_cpu_supports("avx512bw") &&
+        __builtin_cpu_supports("avx512vl") &&
+        __builtin_cpu_supports("avx512cd") &&
+        __builtin_cpu_supports("avx512ifma") &&
+        __builtin_cpu_supports("avx512vbmi") &&
+        __builtin_cpu_supports("avx512vbmi2") &&
+        __builtin_cpu_supports("avx512vnni") &&
+        __builtin_cpu_supports("avx512bitalg") &&
+        __builtin_cpu_supports("avx512vpopcntdq") &&
+        __builtin_cpu_supports("vpclmulqdq") &&
+        __builtin_cpu_supports("gfni") &&
+        __builtin_cpu_supports("vaes") &&
+        __builtin_cpu_supports("pclmul") &&
+        __builtin_cpu_supports("avx2") &&
+        __builtin_cpu_supports("bmi2")) {
+        t = 2;
+    } else if (__builtin_cpu_supports("avx512f") &&
+               __builtin_cpu_supports("avx512dq") &&
+               __builtin_cpu_supports("avx512bw") &&
+               __builtin_cpu_supports("avx512vl") &&
+               __builtin_cpu_supports("avx512cd") &&
+               __builtin_cpu_supports("pclmul") &&
+               __builtin_cpu_supports("avx2") &&
+               __builtin_cpu_supports("bmi2")) {
+        t = 1;
+    } else {
+        t = 0;
+    }
+    const char *env = getenv("DRSOLVE_SIMD_TIER");
+    if (env && *env >= '0' && *env <= '2') {
+        int req = *env - '0';
+        if (req < t)
+            t = req;
+    }
+    __atomic_store_n(&cached, t, __ATOMIC_RELAXED);
+    return t;
+}
+
+dr_mq_split_status dr_mq_split_find_root(ulong *root,
+    const nmod_mpoly_struct *equations, slong n, const nmod_mpoly_ctx_t ctx)
+{
+    int tier = dr_mq_split_runtime_tier();
+    if (tier == 2)
+        return dr_mq_split_find_root_avx512_gfni(root, equations, n, ctx);
+    if (tier == 1)
+        return dr_mq_split_find_root_avx512_bw(root, equations, n, ctx);
+    return dr_mq_split_find_root_base(root, equations, n, ctx);
+}
+
+dr_mq_split_status dr_mq_split_find_root_gf2n(fq_nmod_struct *root,
+    const fq_nmod_mpoly_struct *equations, slong n,
+    const fq_nmod_mpoly_ctx_t mctx)
+{
+    int tier = dr_mq_split_runtime_tier();
+    if (tier == 2)
+        return dr_mq_split_find_root_gf2n_avx512_gfni(root, equations, n, mctx);
+    if (tier == 1)
+        return dr_mq_split_find_root_gf2n_avx512_bw(root, equations, n, mctx);
+    return dr_mq_split_find_root_gf2n_base(root, equations, n, mctx);
+}
+#endif

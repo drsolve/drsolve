@@ -7649,7 +7649,7 @@ static dr_mq_split_status split_gf2n_solve_recursive(uint16_t *root, const split
     return DR_MQ_SPLIT_NO_ROOT;
 }
 
-dr_mq_split_status dr_mq_split_find_root_gf2n(fq_nmod_struct *root,
+dr_mq_split_status DR_MQ_SPLIT_ENTRY(dr_mq_split_find_root_gf2n)(fq_nmod_struct *root,
     const fq_nmod_mpoly_struct *equations, slong n,
     const fq_nmod_mpoly_ctx_t mctx)
 {

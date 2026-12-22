@@ -1,6 +1,20 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "mq_flag.h"
 #include "fq_nmod_roots.h"
+#include <stdlib.h>
+
+#if defined(DRSOLVE_X86_64_DISPATCH) && !defined(DRSOLVE_MQ_FLAG_IMPL_SUFFIX)
+#define DRSOLVE_MQ_FLAG_IS_DISPATCHER 1
+#define DRSOLVE_MQ_FLAG_IMPL_SUFFIX _base
+#endif
+
+#ifdef DRSOLVE_MQ_FLAG_IMPL_SUFFIX
+#define DR_MQ_FLAG_CAT2(a, b) a##b
+#define DR_MQ_FLAG_CAT(a, b)  DR_MQ_FLAG_CAT2(a, b)
+#define DR_MQ_FLAG_ENTRY(fn)  __attribute__((noinline)) DR_MQ_FLAG_CAT(fn, DRSOLVE_MQ_FLAG_IMPL_SUFFIX)
+#else
+#define DR_MQ_FLAG_ENTRY(fn)  fn
+#endif
 
 #include <gmp.h>
 #include <flint/flint.h>
@@ -4391,6 +4405,9 @@ static size_t flag_available_ram_bytes(void)
     return fallback;
 }
 
+#if defined(DRSOLVE_MQ_FLAG_IMPL_SUFFIX) && !defined(DRSOLVE_MQ_FLAG_IS_DISPATCHER)
+static
+#endif
 slong dr_mq_flag_auto_orbit_budget(slong n, ulong prime)
 {
     if (n <= 2)
@@ -5243,7 +5260,7 @@ cleanup:
     return final_status;
 }
 
-dr_mq_flag_status dr_mq_flag_find_root_adaptive(ulong *root,
+dr_mq_flag_status DR_MQ_FLAG_ENTRY(dr_mq_flag_find_root_adaptive)(ulong *root,
     const nmod_mpoly_struct *equations, slong n, const nmod_mpoly_ctx_t ctx,
     slong orbit_budget, slong max_retries)
 {
@@ -5307,6 +5324,7 @@ dr_mq_flag_status dr_mq_flag_find_root_adaptive(ulong *root,
     return status;
 }
 
+#if !defined(DRSOLVE_MQ_FLAG_IMPL_SUFFIX)
 dr_mq_flag_status dr_mq_flag_find_root(ulong *root,
     const nmod_mpoly_struct *equations, slong n, const nmod_mpoly_ctx_t ctx,
     slong orbit_budget)
@@ -5315,3 +5333,49 @@ dr_mq_flag_status dr_mq_flag_find_root(ulong *root,
         return DR_MQ_FLAG_INVALID;
     return dr_mq_flag_find_root_adaptive(root, equations, n, ctx, orbit_budget, 0);
 }
+#elif defined(DRSOLVE_MQ_FLAG_IS_DISPATCHER)
+extern dr_mq_flag_status dr_mq_flag_find_root_adaptive_avx512(ulong *root,
+    const nmod_mpoly_struct *equations, slong n, const nmod_mpoly_ctx_t ctx,
+    slong orbit_budget, slong max_retries);
+
+static int dr_mq_flag_runtime_avx512(void)
+{
+    static int cached = -1;
+    int t = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (t >= 0)
+        return t;
+    __builtin_cpu_init();
+    t = (__builtin_cpu_supports("avx512f") &&
+         __builtin_cpu_supports("avx512dq") &&
+         __builtin_cpu_supports("avx512bw") &&
+         __builtin_cpu_supports("avx512vl") &&
+         __builtin_cpu_supports("avx512cd") &&
+         __builtin_cpu_supports("avx2") &&
+         __builtin_cpu_supports("bmi2")) ? 1 : 0;
+    const char *env = getenv("DRSOLVE_SIMD_TIER");
+    if (env && *env == '0')
+        t = 0;
+    __atomic_store_n(&cached, t, __ATOMIC_RELAXED);
+    return t;
+}
+
+dr_mq_flag_status dr_mq_flag_find_root_adaptive(ulong *root,
+    const nmod_mpoly_struct *equations, slong n, const nmod_mpoly_ctx_t ctx,
+    slong orbit_budget, slong max_retries)
+{
+    if (dr_mq_flag_runtime_avx512())
+        return dr_mq_flag_find_root_adaptive_avx512(root, equations, n, ctx,
+            orbit_budget, max_retries);
+    return dr_mq_flag_find_root_adaptive_base(root, equations, n, ctx,
+        orbit_budget, max_retries);
+}
+
+dr_mq_flag_status dr_mq_flag_find_root(ulong *root,
+    const nmod_mpoly_struct *equations, slong n, const nmod_mpoly_ctx_t ctx,
+    slong orbit_budget)
+{
+    if (orbit_budget < 1)
+        return DR_MQ_FLAG_INVALID;
+    return dr_mq_flag_find_root_adaptive(root, equations, n, ctx, orbit_budget, 0);
+}
+#endif

@@ -20,6 +20,7 @@ project(drsolve
 option(DRSOLVE_ENABLE_PML       "Use bundled pml_det when available" ON)
 option(DRSOLVE_ENABLE_OPENMP    "Enable OpenMP if available"              ON)
 option(DRSOLVE_ENABLE_LTO       "Enable Link Time Optimization (-flto)"   ON)
+option(DRSOLVE_ENABLE_CPU_DISPATCH "Enable x86_64 runtime SIMD dispatch for MQ solvers" ON)
 option(DRSOLVE_ENABLE_ASAN      "Enable AddressSanitizer"                 OFF)
 option(DRSOLVE_STATIC           "Link FLINT/PML statically into binary"   OFF)
 option(DRSOLVE_BUILD_SHARED_LIB "Build libdrsolve as a shared library"      ON)
@@ -618,6 +619,54 @@ check_c_source_compiles("
 " DRSOLVE_HAVE_FLINT_SD_FFT)
 cmake_pop_check_state()
 
+set(DRSOLVE_USE_X86_64_DISPATCH FALSE)
+if(DRSOLVE_ENABLE_CPU_DISPATCH AND NOT DRSOLVE_WINDOWS AND
+   CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+  set(_mq_tier1_flags
+    -march=x86-64-v3 -mpclmul -mavx512f -mavx512dq -mavx512bw -mavx512vl -mavx512cd)
+  set(_mq_tier2_flags
+    ${_mq_tier1_flags} -mavx512ifma -mavx512vbmi -mavx512vbmi2 -mavx512vnni
+    -mavx512bitalg -mavx512vpopcntdq -mvpclmulqdq -mgfni -mvaes)
+  string(JOIN " " _mq_tier2_flag_str ${_mq_tier2_flags})
+  cmake_push_check_state()
+  set(CMAKE_REQUIRED_FLAGS "${CMAKE_C_FLAGS} ${_mq_tier2_flag_str}")
+  set(CMAKE_REQUIRED_LIBRARIES ${_sys_libs})
+  unset(DRSOLVE_HAVE_X86_64_DISPATCH_ISA CACHE)
+  check_c_source_compiles("
+    #include <immintrin.h>
+    int main(void) {
+      __builtin_cpu_init();
+      int ok = __builtin_cpu_supports(\"avx2\") &&
+               __builtin_cpu_supports(\"bmi2\") &&
+               __builtin_cpu_supports(\"pclmul\") &&
+               __builtin_cpu_supports(\"avx512f\") &&
+               __builtin_cpu_supports(\"avx512dq\") &&
+               __builtin_cpu_supports(\"avx512bw\") &&
+               __builtin_cpu_supports(\"avx512vl\") &&
+               __builtin_cpu_supports(\"avx512cd\") &&
+               __builtin_cpu_supports(\"avx512ifma\") &&
+               __builtin_cpu_supports(\"avx512vbmi\") &&
+               __builtin_cpu_supports(\"avx512vbmi2\") &&
+               __builtin_cpu_supports(\"avx512vnni\") &&
+               __builtin_cpu_supports(\"avx512bitalg\") &&
+               __builtin_cpu_supports(\"avx512vpopcntdq\") &&
+               __builtin_cpu_supports(\"vpclmulqdq\") &&
+               __builtin_cpu_supports(\"gfni\") &&
+               __builtin_cpu_supports(\"vaes\");
+      __m512i z = _mm512_setzero_si512();
+      z = _mm512_gf2p8mul_epi8(z, z);
+      return ok ? (int)_mm_cvtsi128_si32(_mm512_castsi512_si128(z)) : 0;
+    }
+  " DRSOLVE_HAVE_X86_64_DISPATCH_ISA)
+  cmake_pop_check_state()
+  if(DRSOLVE_HAVE_X86_64_DISPATCH_ISA)
+    set(DRSOLVE_USE_X86_64_DISPATCH TRUE)
+    message(STATUS "x86_64 MQ SIMD runtime dispatch: enabled (AVX2 / AVX-512BW / AVX-512+GFNI+IFMA)")
+  else()
+    message(STATUS "x86_64 MQ SIMD runtime dispatch: compiler/runtime support unavailable; using single-ISA build")
+  endif()
+endif()
+
 # ============================================================
 # Math source list  (shared between library and exe targets)
 # ============================================================
@@ -718,6 +767,46 @@ set(MATH_SOURCES
   ${MATH_INTERNAL_HEADERS}
 )
 
+if(DRSOLVE_USE_X86_64_DISPATCH)
+  check_c_compiler_flag(-fno-lto _drsolve_have_fno_lto)
+  add_library(drsolve_mq_dispatch OBJECT
+    src/solver/mq_split_avx512_gfni.c
+    src/solver/mq_split_avx512_bw.c
+    src/solver/mq_flag_avx512.c
+  )
+  set_target_properties(drsolve_mq_dispatch PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    INTERPROCEDURAL_OPTIMIZATION OFF
+    INTERPROCEDURAL_OPTIMIZATION_RELEASE OFF
+  )
+  target_include_directories(drsolve_mq_dispatch PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+    $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/pml_det>
+  )
+  target_link_libraries(drsolve_mq_dispatch PRIVATE FLINT::FLINT)
+  if(OpenMP_C_FOUND)
+    target_link_libraries(drsolve_mq_dispatch PRIVATE OpenMP::OpenMP_C)
+  endif()
+  target_compile_definitions(drsolve_mq_dispatch PRIVATE DRSOLVE_X86_64_DISPATCH=1)
+  if(NOT DRSOLVE_HAVE_FLINT_SD_FFT)
+    target_compile_definitions(drsolve_mq_dispatch PRIVATE DRSOLVE_NO_FLINT_SD_FFT=1)
+  endif()
+  target_compile_options(drsolve_mq_dispatch PRIVATE
+    $<$<CONFIG:Release>:-O3>
+    $<$<CONFIG:Debug>:-O0 -g>
+  )
+  if(_drsolve_have_fno_lto)
+    target_compile_options(drsolve_mq_dispatch PRIVATE -fno-lto)
+  endif()
+  set_source_files_properties(src/solver/mq_split_avx512_gfni.c PROPERTIES
+    COMPILE_OPTIONS "${_mq_tier2_flags}")
+  set_source_files_properties(
+    src/solver/mq_split_avx512_bw.c
+    src/solver/mq_flag_avx512.c
+    PROPERTIES COMPILE_OPTIONS "${_mq_tier1_flags}")
+  list(APPEND MATH_SOURCES $<TARGET_OBJECTS:drsolve_mq_dispatch>)
+endif()
+
 # Convenience function: apply standard settings to a drsolve target
 function(drsolve_target_common _tgt)
   target_include_directories(${_tgt} PRIVATE
@@ -727,6 +816,9 @@ function(drsolve_target_common _tgt)
   target_link_libraries(${_tgt} PUBLIC ${_drsolve_deps})
   if(NOT DRSOLVE_HAVE_FLINT_SD_FFT)
     target_compile_definitions(${_tgt} PRIVATE DRSOLVE_NO_FLINT_SD_FFT=1)
+  endif()
+  if(DRSOLVE_USE_X86_64_DISPATCH)
+    target_compile_definitions(${_tgt} PRIVATE DRSOLVE_X86_64_DISPATCH=1)
   endif()
   target_compile_options(${_tgt} PRIVATE
     $<$<CONFIG:Release>:-O3>
