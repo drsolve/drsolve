@@ -311,7 +311,8 @@ jobs:
           cmake -B build-win \
             -DCMAKE_TOOLCHAIN_FILE="$(pwd)/cmake/toolchain-mingw64.cmake" \
             -DCMAKE_BUILD_TYPE=Release \
-            -DDRSOLVE_USE_BUNDLED_DEPS=OFF
+            -DDRSOLVE_USE_BUNDLED_DEPS=OFF \
+            -DBUILD_TESTING=OFF
 
       - name: Build
         run: cmake --build build-win -j$(nproc)

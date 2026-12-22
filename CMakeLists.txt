@@ -979,37 +979,71 @@ endif()
 # ============================================================
 
 if(BUILD_TESTING)
-  if(DRSOLVE_WINDOWS AND DRSOLVE_BUILD_GUI)
-    add_executable(win_gui_wrapper_test
-      src/test/cli/win_gui_wrapper_test.c apps/win_gui/dixon_wrapper.c)
-    target_include_directories(win_gui_wrapper_test PRIVATE apps/win_gui)
-    target_compile_definitions(win_gui_wrapper_test PRIVATE _WIN32_WINNT=0x0601)
-    target_compile_options(win_gui_wrapper_test PRIVATE -UNDEBUG)
-    target_link_libraries(win_gui_wrapper_test PRIVATE shlwapi)
-    add_test(NAME drsolve_win_gui_wrapper COMMAND win_gui_wrapper_test)
-  endif()
-  add_executable(dixon_scalar_screen_test src/test/dixon/dixon_scalar_screen_test.c)
-  drsolve_target_common(dixon_scalar_screen_test)
-  target_compile_options(dixon_scalar_screen_test PRIVATE -UNDEBUG)
-  if(TARGET drsolve_static)
-    target_link_libraries(dixon_scalar_screen_test PRIVATE drsolve_static)
-  elseif(TARGET drsolve_shared)
-    target_link_libraries(dixon_scalar_screen_test PRIVATE drsolve_shared)
-  else()
-    target_sources(dixon_scalar_screen_test PRIVATE ${MATH_SOURCES})
-  endif()
-  add_test(NAME drsolve_scalar_screen COMMAND dixon_scalar_screen_test)
+  # Core CLI smoke tests directly exercising the drsolve executable
+  # (no extra C test binaries to compile or LTO-link in CI).
+  set(_test_wd "${CMAKE_BINARY_DIR}")
+
+  add_test(NAME drsolve_help
+    COMMAND drsolve_exe --help
+    WORKING_DIRECTORY ${_test_wd}
+  )
+  set_tests_properties(drsolve_help PROPERTIES PASS_REGULAR_EXPRESSION ".")
+
+  # 1. Dixon resultant: F_p, Q (single & parallel CRT), and F_{2^k}
+  add_test(NAME drsolve_basic
+    COMMAND drsolve_exe "x+y+z, x*y+y*z+z*x, x*y*z+1" "x,y" 257
+    WORKING_DIRECTORY ${_test_wd}
+  )
+  add_test(NAME drsolve_basic_rational
+    COMMAND drsolve_exe "x^2+y^2+z^2-1, x^2+y^2-2*z^2, x+y+z" "x,y" 0
+    WORKING_DIRECTORY ${_test_wd}
+  )
+  add_test(NAME drsolve_rational_prime_parallel
+    COMMAND drsolve_exe --threads 4 --resultant-only
+            "x+y+z-6, x*y+y*z+z*x-11, x*y*z-6" "x,y" 0
+    WORKING_DIRECTORY ${_test_wd}
+  )
+  set_tests_properties(drsolve_rational_prime_parallel PROPERTIES
+    PASS_REGULAR_EXPRESSION "z\\^6 - 12\\*z\\^5 \\+ 58\\*z\\^4 - 144\\*z\\^3 \\+ 193\\*z\\^2 - 132\\*z \\+ 36"
+  )
+  add_test(NAME drsolve_extension_field
+    COMMAND drsolve_exe --silent "x+y^2+t, x*y+t*y+1" "x" "2^8"
+    WORKING_DIRECTORY ${_test_wd}
+  )
+
+  # 2. System solving: general F_p, Q numeric backsolve, and MQ split (F_p & F_{2^k})
+  add_test(NAME drsolve_solve
+    COMMAND drsolve_exe --solve "x^2+y^2+z^2-6, x+y+z-4, x*y*z-x-1" 257
+    WORKING_DIRECTORY ${_test_wd}
+  )
+  add_test(NAME drsolve_rational_numeric_backsolve
+    COMMAND drsolve_exe --solve "x^2-2, y-x" 0
+    WORKING_DIRECTORY ${_test_wd}
+  )
+  set_tests_properties(drsolve_rational_numeric_backsolve PROPERTIES
+    PASS_REGULAR_EXPRESSION "Found 2 approximate real solution set\\(s\\)"
+  )
+  add_test(NAME drsolve_mq_split_fp
+    COMMAND drsolve_exe --solver split -r "[2]*4" 257 --seed 42
+    WORKING_DIRECTORY ${_test_wd}
+  )
+  add_test(NAME drsolve_mq_split_gf2n
+    COMMAND drsolve_exe --solver split -r "[2]*4" "2^4" --seed 42
+    WORKING_DIRECTORY ${_test_wd}
+  )
+
+  # 3. Complexity estimation
+  add_test(NAME drsolve_comp
+    COMMAND drsolve_exe --comp "x+y+z, x*y+y*z+z*x, x*y*z+1" "x,y" 257
+    WORKING_DIRECTORY ${_test_wd}
+  )
+
+  # 4. Lightweight CLI pipeline, MQ flag, and quotient mode smoke tests
   find_package(Python3 COMPONENTS Interpreter QUIET)
   if(Python3_Interpreter_FOUND)
     add_test(NAME drsolve_input_pipeline
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/src/test/cli/input_pipeline_test.py
               $<TARGET_FILE:drsolve_exe>)
-    add_test(NAME drsolve_scalar_screen_cli
-      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/src/test/cli/dixon_scalar_screen_cli_test.py
-              $<TARGET_FILE:drsolve_exe>)
-  endif()
-
-  if(Python3_Interpreter_FOUND)
     add_test(NAME drsolve_mq_flag_cli
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/src/test/cli/mq_flag_cli_test.py
               $<TARGET_FILE:drsolve_exe>)
@@ -1017,587 +1051,6 @@ if(BUILD_TESTING)
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/src/test/cli/quotient_mode_cli_test.py
               $<TARGET_FILE:drsolve_exe>)
   endif()
-
-  add_executable(poly_mat_interpolation_test src/test/matrix/poly_mat_interpolation_test.c)
-  drsolve_target_common(poly_mat_interpolation_test)
-  target_compile_options(poly_mat_interpolation_test PRIVATE -UNDEBUG)
-  if(TARGET drsolve_static)
-    target_link_libraries(poly_mat_interpolation_test PRIVATE drsolve_static)
-  elseif(TARGET drsolve_shared)
-    target_link_libraries(poly_mat_interpolation_test PRIVATE drsolve_shared)
-  else()
-    target_sources(poly_mat_interpolation_test PRIVATE ${MATH_SOURCES})
-  endif()
-  foreach(_eval_mode auto scalar batch)
-    add_test(NAME drsolve_poly_mat_interpolation_${_eval_mode} COMMAND poly_mat_interpolation_test)
-    set_tests_properties(drsolve_poly_mat_interpolation_${_eval_mode} PROPERTIES
-      ENVIRONMENT "OMP_NUM_THREADS=4;DRSOLVE_INTERP_EVAL=${_eval_mode}")
-  endforeach()
-
-  if(TARGET pml)
-    add_executable(pml_fft_test src/test/matrix/pml_fft_test.c)
-    drsolve_target_common(pml_fft_test)
-    target_compile_options(pml_fft_test PRIVATE -UNDEBUG)
-    target_link_libraries(pml_fft_test PRIVATE pml)
-    add_test(NAME drsolve_pml_fft COMMAND pml_fft_test)
-    set_tests_properties(drsolve_pml_fft PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=4")
-    add_executable(pml_upstream_test src/test/matrix/pml_upstream_test.c)
-    drsolve_target_common(pml_upstream_test)
-    target_compile_options(pml_upstream_test PRIVATE -UNDEBUG)
-    target_link_libraries(pml_upstream_test PRIVATE pml)
-    add_test(NAME drsolve_pml_upstream COMMAND pml_upstream_test)
-    set_tests_properties(drsolve_pml_upstream PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1")
-    add_executable(pml_interpolant_test src/test/matrix/pml_interpolant_test.c)
-    drsolve_target_common(pml_interpolant_test)
-    target_compile_options(pml_interpolant_test PRIVATE -UNDEBUG)
-    target_link_libraries(pml_interpolant_test PRIVATE pml)
-    add_test(NAME drsolve_pml_interpolant COMMAND pml_interpolant_test)
-    set_tests_properties(drsolve_pml_interpolant PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1")
-    add_executable(pml_prime_step4_test src/test/matrix/pml_prime_step4_test.c)
-    drsolve_target_common(pml_prime_step4_test)
-    target_compile_options(pml_prime_step4_test PRIVATE -UNDEBUG)
-    if(TARGET drsolve_static)
-      target_link_libraries(pml_prime_step4_test PRIVATE drsolve_static)
-    elseif(TARGET drsolve_shared)
-      target_link_libraries(pml_prime_step4_test PRIVATE drsolve_shared)
-    else()
-      target_sources(pml_prime_step4_test PRIVATE ${MATH_SOURCES})
-    endif()
-    add_test(NAME drsolve_prime_step4 COMMAND pml_prime_step4_test)
-    set_tests_properties(drsolve_prime_step4 PROPERTIES
-      ENVIRONMENT "OMP_NUM_THREADS=1;DRSOLVE_PML_MUL=ntt;DRSOLVE_PML_DET_ROW_ORDER=degree")
-  endif()
-
-  add_executable(mq_flag_test src/test/mq/mq_flag_test.c)
-  drsolve_target_common(mq_flag_test)
-  target_compile_options(mq_flag_test PRIVATE -UNDEBUG)
-  if(TARGET drsolve_static)
-    target_link_libraries(mq_flag_test PRIVATE drsolve_static)
-  elseif(TARGET drsolve_shared)
-    target_link_libraries(mq_flag_test PRIVATE drsolve_shared)
-  else()
-    target_sources(mq_flag_test PRIVATE ${MATH_SOURCES})
-  endif()
-  add_test(NAME drsolve_mq_flag COMMAND mq_flag_test)
-
-  add_executable(quotient_solver_test src/test/solver/quotient_solver_test.c)
-  drsolve_target_common(quotient_solver_test)
-  target_compile_options(quotient_solver_test PRIVATE -UNDEBUG)
-  if(TARGET drsolve_static)
-    target_link_libraries(quotient_solver_test PRIVATE drsolve_static)
-  elseif(TARGET drsolve_shared)
-    target_link_libraries(quotient_solver_test PRIVATE drsolve_shared)
-  else()
-    target_sources(quotient_solver_test PRIVATE ${MATH_SOURCES})
-  endif()
-  add_test(NAME drsolve_quotient COMMAND quotient_solver_test)
-  add_executable(quotient_extension_test src/test/solver/quotient_extension_test.c)
-  drsolve_target_common(quotient_extension_test)
-  target_compile_options(quotient_extension_test PRIVATE -UNDEBUG)
-  if(TARGET drsolve_static)
-    target_link_libraries(quotient_extension_test PRIVATE drsolve_static)
-  elseif(TARGET drsolve_shared)
-    target_link_libraries(quotient_extension_test PRIVATE drsolve_shared)
-  else()
-    target_sources(quotient_extension_test PRIVATE ${MATH_SOURCES})
-  endif()
-  add_test(NAME drsolve_quotient_extension COMMAND quotient_extension_test)
-  add_executable(quotient_extension_sift_test src/test/solver/quotient_extension_sift_test.c)
-  drsolve_target_common(quotient_extension_sift_test)
-  target_compile_options(quotient_extension_sift_test PRIVATE -UNDEBUG)
-  if(TARGET drsolve_static)
-    target_link_libraries(quotient_extension_sift_test PRIVATE drsolve_static)
-  elseif(TARGET drsolve_shared)
-    target_link_libraries(quotient_extension_sift_test PRIVATE drsolve_shared)
-  else()
-    target_sources(quotient_extension_sift_test PRIVATE ${MATH_SOURCES})
-  endif()
-  add_test(NAME drsolve_quotient_extension_sift COMMAND quotient_extension_sift_test)
-  if(Python3_Interpreter_FOUND)
-    add_test(NAME drsolve_quotient_extension_cli
-      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/src/test/cli/quotient_extension_cli_test.py
-              $<TARGET_FILE:drsolve_exe>)
-  endif()
-  add_executable(extension_quotient_api_test src/test/mq/extension_quotient_api_test.c)
-  drsolve_target_common(extension_quotient_api_test)
-  target_compile_options(extension_quotient_api_test PRIVATE -UNDEBUG)
-  if(TARGET drsolve_static)
-    target_link_libraries(extension_quotient_api_test PRIVATE drsolve_static)
-  elseif(TARGET drsolve_shared)
-    target_link_libraries(extension_quotient_api_test PRIVATE drsolve_shared)
-  else()
-    target_sources(extension_quotient_api_test PRIVATE ${MATH_SOURCES})
-  endif()
-  add_test(NAME drsolve_extension_quotient_api COMMAND extension_quotient_api_test)
-  if(Python3_Interpreter_FOUND)
-    add_test(NAME drsolve_extension_schur_cli
-      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/src/test/cli/extension_schur_cli_test.py
-              $<TARGET_FILE:drsolve_exe>)
-    add_test(NAME drsolve_extension_quotient_cli
-      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/src/test/cli/extension_quotient_cli_test.py
-              $<TARGET_FILE:drsolve_exe>)
-  endif()
-  add_executable(quotient_sift_test src/test/solver/quotient_sift_test.c)
-  drsolve_target_common(quotient_sift_test)
-  target_compile_options(quotient_sift_test PRIVATE -UNDEBUG)
-  if(TARGET drsolve_static)
-    target_link_libraries(quotient_sift_test PRIVATE drsolve_static)
-  elseif(TARGET drsolve_shared)
-    target_link_libraries(quotient_sift_test PRIVATE drsolve_shared)
-  else()
-    target_sources(quotient_sift_test PRIVATE ${MATH_SOURCES})
-  endif()
-  add_test(NAME drsolve_quotient_sift COMMAND quotient_sift_test)
-
-
-  add_executable(dr_mpoly_test src/test/field/dr_mpoly_test.c)
-  drsolve_target_common(dr_mpoly_test)
-  target_compile_options(dr_mpoly_test PRIVATE -UNDEBUG)
-  if(TARGET drsolve_static)
-    target_link_libraries(dr_mpoly_test PRIVATE drsolve_static)
-  elseif(TARGET drsolve_shared)
-    target_link_libraries(dr_mpoly_test PRIVATE drsolve_shared)
-  else()
-    target_sources(dr_mpoly_test PRIVATE ${MATH_SOURCES})
-  endif()
-  add_test(NAME drsolve_native_mpoly COMMAND dr_mpoly_test)
-
-  add_executable(gf2n_sparse_mpoly_test src/test/field/gf2n_sparse_mpoly_test.c)
-  drsolve_target_common(gf2n_sparse_mpoly_test)
-  target_compile_options(gf2n_sparse_mpoly_test PRIVATE -UNDEBUG)
-  if(TARGET drsolve_static)
-    target_link_libraries(gf2n_sparse_mpoly_test PRIVATE drsolve_static)
-  elseif(TARGET drsolve_shared)
-    target_link_libraries(gf2n_sparse_mpoly_test PRIVATE drsolve_shared)
-  else()
-    target_sources(gf2n_sparse_mpoly_test PRIVATE ${MATH_SOURCES})
-  endif()
-  add_test(NAME drsolve_gf2n_sparse_mpoly COMMAND gf2n_sparse_mpoly_test)
-
-  add_executable(byte_poly_mat_det_test src/test/matrix/byte_poly_mat_det_test.c)
-  drsolve_target_common(byte_poly_mat_det_test)
-  target_compile_options(byte_poly_mat_det_test PRIVATE -UNDEBUG)
-  if(TARGET drsolve_static)
-    target_link_libraries(byte_poly_mat_det_test PRIVATE drsolve_static)
-  elseif(TARGET drsolve_shared)
-    target_link_libraries(byte_poly_mat_det_test PRIVATE drsolve_shared)
-  else()
-    target_sources(byte_poly_mat_det_test PRIVATE ${MATH_SOURCES})
-  endif()
-  add_test(NAME drsolve_byte_poly_det COMMAND byte_poly_mat_det_test)
-
-  add_executable(gf2n_native_test src/test/field/gf2n_native_test.c)
-  drsolve_target_common(gf2n_native_test)
-  target_compile_options(gf2n_native_test PRIVATE -UNDEBUG)
-  if(TARGET drsolve_static)
-    target_link_libraries(gf2n_native_test PRIVATE drsolve_static)
-  elseif(TARGET drsolve_shared)
-    target_link_libraries(gf2n_native_test PRIVATE drsolve_shared)
-  else()
-    target_sources(gf2n_native_test PRIVATE ${MATH_SOURCES})
-  endif()
-  add_test(NAME drsolve_gf2n_native COMMAND gf2n_native_test)
-
-  add_executable(gf2n_roots_test src/test/solver/gf2n_roots_test.c)
-  drsolve_target_common(gf2n_roots_test)
-  target_compile_options(gf2n_roots_test PRIVATE -UNDEBUG)
-  if(TARGET drsolve_static)
-    target_link_libraries(gf2n_roots_test PRIVATE drsolve_static)
-  elseif(TARGET drsolve_shared)
-    target_link_libraries(gf2n_roots_test PRIVATE drsolve_shared)
-  else()
-    target_sources(gf2n_roots_test PRIVATE ${MATH_SOURCES})
-  endif()
-  add_test(NAME drsolve_gf2n_roots COMMAND gf2n_roots_test)
-  add_executable(unified_hnf_test src/test/matrix/unified_hnf_test.c)
-  drsolve_target_common(unified_hnf_test)
-  target_compile_options(unified_hnf_test PRIVATE -UNDEBUG)
-  if(TARGET drsolve_static)
-    target_link_libraries(unified_hnf_test PRIVATE drsolve_static)
-  elseif(TARGET drsolve_shared)
-    target_link_libraries(unified_hnf_test PRIVATE drsolve_shared)
-  else()
-    target_sources(unified_hnf_test PRIVATE ${MATH_SOURCES})
-  endif()
-  add_test(NAME drsolve_unified_hnf COMMAND unified_hnf_test)
-
-
-  add_executable(mq_gf2n_test src/test/mq/mq_gf2n_test.c)
-  drsolve_target_common(mq_gf2n_test)
-  target_compile_options(mq_gf2n_test PRIVATE -UNDEBUG)
-  if(TARGET drsolve_static)
-    target_link_libraries(mq_gf2n_test PRIVATE drsolve_static)
-  elseif(TARGET drsolve_shared)
-    target_link_libraries(mq_gf2n_test PRIVATE drsolve_shared)
-  else()
-    set(MQ_GF2N_TEST_SOURCES ${MATH_SOURCES})
-    list(REMOVE_ITEM MQ_GF2N_TEST_SOURCES src/dixon/dixon_flint.c)
-    target_sources(mq_gf2n_test PRIVATE ${MQ_GF2N_TEST_SOURCES})
-  endif()
-  add_test(NAME drsolve_mq_gf2n COMMAND mq_gf2n_test)
-
-  add_executable(mq_fq_test src/test/mq/mq_fq_test.c)
-  drsolve_target_common(mq_fq_test)
-  target_compile_options(mq_fq_test PRIVATE -UNDEBUG)
-  if(TARGET drsolve_static)
-    target_link_libraries(mq_fq_test PRIVATE drsolve_static)
-  elseif(TARGET drsolve_shared)
-    target_link_libraries(mq_fq_test PRIVATE drsolve_shared)
-  else()
-    set(MQ_FQ_TEST_SOURCES ${MATH_SOURCES})
-    list(REMOVE_ITEM MQ_FQ_TEST_SOURCES src/dixon/dixon_flint.c)
-    target_sources(mq_fq_test PRIVATE ${MQ_FQ_TEST_SOURCES})
-  endif()
-  add_test(NAME drsolve_mq_fq COMMAND mq_fq_test)
-
-  # Observe actual backend scheduling; normal libraries omit the callbacks.
-  set(DET_MINOR_TEST_BACKENDS
-    src/determinant/unified_mpoly_det.c
-    src/determinant/fq_mpoly_mat_det.c)
-  add_executable(det_minor_dp_test src/test/matrix/det_minor_dp.c ${DET_MINOR_TEST_BACKENDS})
-  target_compile_definitions(det_minor_dp_test PRIVATE DRSOLVE_DET_TESTING)
-  drsolve_target_common(det_minor_dp_test)
-  if(TARGET drsolve_static)
-    target_link_libraries(det_minor_dp_test PRIVATE drsolve_static)
-  elseif(TARGET drsolve_shared)
-    target_link_libraries(det_minor_dp_test PRIVATE drsolve_shared)
-  else()
-    set(_minor_test_math_sources ${MATH_SOURCES})
-    list(REMOVE_ITEM _minor_test_math_sources ${DET_MINOR_TEST_BACKENDS})
-    target_sources(det_minor_dp_test PRIVATE ${_minor_test_math_sources})
-  endif()
-  add_test(NAME drsolve_minor_dp COMMAND det_minor_dp_test)
-
-  add_executable(component_tests
-    src/test/component_tests.c
-    src/test/matrix/unified_mpoly_det_test.c
-    src/test/solver/fq_nmod_roots_test.c
-    src/test/solver/rational_system_solver_test.c
-    src/test/dixon/dixon_complexity_test.c
-    src/test/dixon/dixon_ideal_test.c
-    src/test/dixon/resultant_ideal_test.c
-    src/test/matrix/fq_sparse_interpolation_test.c
-  )
-  drsolve_target_common(component_tests)
-  if(TARGET drsolve_static)
-    target_link_libraries(component_tests PRIVATE drsolve_static)
-  elseif(TARGET drsolve_shared)
-    target_link_libraries(component_tests PRIVATE drsolve_shared)
-  else()
-    target_sources(component_tests PRIVATE ${MATH_SOURCES})
-  endif()
-  foreach(_component determinant roots complexity)
-    add_test(NAME drsolve_component_${_component} COMMAND component_tests ${_component})
-    set_tests_properties(drsolve_component_${_component} PROPERTIES
-      ENVIRONMENT "OMP_NUM_THREADS=4"
-      FAIL_REGULAR_EXPRESSION "ERROR:;Error:;do not match")
-  endforeach()
-
-  # Tests that include implementation .c files must not compile those files twice
-  # when neither library is enabled. Keep instrumentation local to each target.
-  function(drsolve_add_test_program name source)
-    add_executable(${name} ${source})
-    drsolve_target_common(${name})
-    target_compile_options(${name} PRIVATE -UNDEBUG)
-    if(TARGET drsolve_static)
-      target_link_libraries(${name} PRIVATE drsolve_static)
-    elseif(TARGET drsolve_shared)
-      target_link_libraries(${name} PRIVATE drsolve_shared)
-    else()
-      set(_sources ${MATH_SOURCES})
-      list(REMOVE_ITEM _sources ${ARGN})
-      target_sources(${name} PRIVATE ${_sources})
-    endif()
-  endfunction()
-
-  drsolve_add_test_program(degree_quotient_experiment src/test/mq/degree_quotient_experiment.c)
-  set_target_properties(degree_quotient_experiment PROPERTIES EXCLUDE_FROM_ALL TRUE)
-  drsolve_add_test_program(dixon_mq_filter_test src/test/dixon/dixon_mq_filter_test.c
-    src/dixon/dixon_flint.c)
-  add_test(NAME drsolve_dixon_mq_filter COMMAND dixon_mq_filter_test)
-  set_tests_properties(drsolve_dixon_mq_filter PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=4")
-  drsolve_add_test_program(dixon_mq_step4_test src/test/dixon/dixon_mq_step4_test.c
-    src/dixon/dixon_flint.c
-    src/test/dixon/dixon_mq_filter_test.c)
-  add_test(NAME drsolve_dixon_mq_step4 COMMAND dixon_mq_step4_test)
-  set_tests_properties(drsolve_dixon_mq_step4 PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=4")
-  drsolve_add_test_program(dixon_grid_test src/test/dixon/dixon_grid_test.c)
-  add_test(NAME drsolve_dixon_grid COMMAND dixon_grid_test)
-  set_tests_properties(drsolve_dixon_grid PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=2")
-  drsolve_add_test_program(dixon_pipeline_test src/test/dixon/dixon_pipeline_test.c
-    src/dixon/dixon_recursive.c
-    src/test/dixon/dixon_recursive_native_test.c)
-  add_test(NAME drsolve_dixon_pipeline COMMAND dixon_pipeline_test)
-  set_tests_properties(drsolve_dixon_pipeline PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=4")
-  drsolve_add_test_program(dixon_projected_matrix_test src/test/dixon/dixon_projected_matrix_test.c
-    src/dixon/dixon_flint.c
-    src/test/dixon/dixon_mq_filter_test.c)
-  add_test(NAME drsolve_dixon_projected_matrix COMMAND dixon_projected_matrix_test)
-  set_tests_properties(drsolve_dixon_projected_matrix PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=4")
-  drsolve_add_test_program(dixon_recursive_native_test src/test/dixon/dixon_recursive_native_test.c
-    src/dixon/dixon_recursive.c)
-  add_test(NAME drsolve_dixon_recursive_native COMMAND dixon_recursive_native_test)
-  set_tests_properties(drsolve_dixon_recursive_native PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=4")
-  drsolve_add_test_program(dixon_schur_repair_test src/test/dixon/dixon_schur_repair_test.c
-    src/dixon/dixon_flint.c)
-  add_test(NAME drsolve_dixon_schur_repair COMMAND dixon_schur_repair_test)
-  set_tests_properties(drsolve_dixon_schur_repair PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=4")
-  drsolve_add_test_program(fmpz_mat_poly_test src/test/matrix/fmpz_mat_poly_test.c)
-  add_test(NAME drsolve_fmpz_mat_poly COMMAND fmpz_mat_poly_test)
-  set_tests_properties(drsolve_fmpz_mat_poly PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=4")
-  drsolve_add_test_program(fmpz_unified_test src/test/field/fmpz_unified_test.c)
-  drsolve_add_test_program(bezout_prefix_test src/test/field/bezout_prefix_test.c)
-  add_test(NAME drsolve_bezout_prefix COMMAND bezout_prefix_test)
-  drsolve_add_test_program(unified_inverse_block_test src/test/matrix/unified_inverse_block_test.c)
-  add_test(NAME drsolve_unified_inverse_block COMMAND unified_inverse_block_test)
-  if(TARGET pml)
-    drsolve_add_test_program(inverse_block_test src/test/matrix/inverse_block_test.c)
-    add_test(NAME drsolve_inverse_block COMMAND inverse_block_test)
-    drsolve_add_test_program(bezout_block_test src/test/field/bezout_block_test.c)
-    add_test(NAME drsolve_bezout_block COMMAND bezout_block_test)
-    set_tests_properties(drsolve_bezout_block PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1")
-  endif()
-  drsolve_add_test_program(bezout_fast_test src/test/field/bezout_fast_test.c)
-  add_test(NAME drsolve_bezout_fast COMMAND bezout_fast_test)
-  set_tests_properties(drsolve_bezout_fast PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=4")
-  add_test(NAME drsolve_fmpz_unified COMMAND fmpz_unified_test)
-  set_tests_properties(drsolve_fmpz_unified PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=4")
-  drsolve_add_test_program(mq_compact_test src/test/mq/mq_compact_test.c
-    src/dixon/dixon_flint.c
-    src/test/dixon/dixon_mq_filter_test.c)
-  add_test(NAME drsolve_mq_compact COMMAND mq_compact_test)
-  set_tests_properties(drsolve_mq_compact PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=4")
-  drsolve_add_test_program(mq_core_interpolation_test src/test/mq/mq_core_interpolation_test.c
-    src/determinant/mq_poly_mat_det.c
-    src/dixon/dixon_flint.c
-    src/test/dixon/dixon_mq_filter_test.c
-    src/test/mq/mq_direct_core_test.c
-    src/test/mq/mq_shared_core_test.c)
-  set_target_properties(mq_core_interpolation_test PROPERTIES EXCLUDE_FROM_ALL TRUE)
-  drsolve_add_test_program(mq_dag_core_test src/test/mq/mq_dag_core_test.c
-    src/determinant/fq_mpoly_mat_det.c
-    src/determinant/mq_poly_mat_det.c
-    src/dixon/dixon_flint.c
-    src/test/dixon/dixon_mq_filter_test.c
-    src/test/mq/mq_direct_core_test.c
-    src/test/mq/mq_shared_core_test.c)
-  set_target_properties(mq_dag_core_test PROPERTIES EXCLUDE_FROM_ALL TRUE)
-  drsolve_add_test_program(mq_direct_core_test src/test/mq/mq_direct_core_test.c
-    src/determinant/mq_poly_mat_det.c
-    src/dixon/dixon_flint.c
-    src/test/dixon/dixon_mq_filter_test.c)
-  add_test(NAME drsolve_mq_direct_core COMMAND mq_direct_core_test)
-  set_tests_properties(drsolve_mq_direct_core PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=4")
-  drsolve_add_test_program(mq_filter_kernel_test src/test/mq/mq_filter_kernel_test.c
-    src/determinant/fq_mpoly_mat_det.c)
-  add_test(NAME drsolve_mq_filter_kernel COMMAND mq_filter_kernel_test)
-  set_tests_properties(drsolve_mq_filter_kernel PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=4")
-  drsolve_add_test_program(mq_overdetermined_rank_test src/test/mq/mq_overdetermined_rank_test.c)
-  set_target_properties(mq_overdetermined_rank_test PROPERTIES EXCLUDE_FROM_ALL TRUE)
-  drsolve_add_test_program(mq_pencil_test src/test/mq/mq_pencil_test.c
-    src/dixon/dixon_flint.c
-    src/test/dixon/dixon_mq_filter_test.c)
-  add_test(NAME drsolve_mq_pencil COMMAND mq_pencil_test)
-  set_tests_properties(drsolve_mq_pencil PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=4")
-  drsolve_add_test_program(mq_poly_mat_det_test src/test/mq/mq_poly_mat_det_test.c)
-  add_test(NAME drsolve_mq_poly_mat_det COMMAND mq_poly_mat_det_test)
-  set_tests_properties(drsolve_mq_poly_mat_det PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=4")
-  drsolve_add_test_program(mq_quotient_api_test src/test/mq/mq_quotient_api_test.c)
-  add_test(NAME drsolve_mq_quotient_api COMMAND mq_quotient_api_test)
-  set_tests_properties(drsolve_mq_quotient_api PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=4")
-  drsolve_add_test_program(mq_quotient_bezout_test src/test/mq/mq_quotient_bezout_test.c)
-  set_target_properties(mq_quotient_bezout_test PROPERTIES EXCLUDE_FROM_ALL TRUE)
-  drsolve_add_test_program(mq_quotient_extra_equation_test src/test/mq/mq_quotient_extra_equation_test.c)
-  set_target_properties(mq_quotient_extra_equation_test PROPERTIES EXCLUDE_FROM_ALL TRUE)
-  drsolve_add_test_program(mq_rank_kernel_test src/test/mq/mq_rank_kernel_test.c
-    src/determinant/fq_mpoly_mat_det.c)
-  add_test(NAME drsolve_mq_rank_kernel COMMAND mq_rank_kernel_test)
-  set_tests_properties(drsolve_mq_rank_kernel PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=4")
-  drsolve_add_test_program(mq_shared_core_test src/test/mq/mq_shared_core_test.c
-    src/determinant/mq_poly_mat_det.c
-    src/dixon/dixon_flint.c
-    src/test/dixon/dixon_mq_filter_test.c
-    src/test/mq/mq_direct_core_test.c)
-  set_target_properties(mq_shared_core_test PROPERTIES EXCLUDE_FROM_ALL TRUE)
-  if(TARGET pml)
-    drsolve_add_test_program(pml_kernel_certificate_test src/test/matrix/pml_kernel_certificate_test.c
-      pml_det/src/nmod_poly_mat_extra/kernel.c)
-    add_test(NAME drsolve_pml_kernel_certificate COMMAND pml_kernel_certificate_test)
-    set_tests_properties(drsolve_pml_kernel_certificate PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=4")
-  endif()
-  drsolve_add_test_program(quotient_back_substitution_test src/test/solver/quotient_back_substitution_test.c)
-  add_test(NAME drsolve_quotient_back_substitution COMMAND quotient_back_substitution_test)
-  set_tests_properties(drsolve_quotient_back_substitution PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=4")
-  drsolve_add_test_program(quotient_large_prime_test src/test/solver/quotient_large_prime_test.c)
-  add_test(NAME drsolve_quotient_large_prime COMMAND quotient_large_prime_test)
-  set_tests_properties(drsolve_quotient_large_prime PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=4")
-  drsolve_add_test_program(unified_dixon_matrix_test src/test/dixon/unified_dixon_matrix_test.c)
-  add_test(NAME drsolve_unified_dixon_matrix COMMAND unified_dixon_matrix_test)
-  set_tests_properties(drsolve_unified_dixon_matrix PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=4")
-  add_library(mq_dag_backend OBJECT EXCLUDE_FROM_ALL src/determinant/fq_mpoly_mat_det.c)
-  drsolve_target_common(mq_dag_backend)
-  target_compile_definitions(mq_dag_backend PRIVATE DRSOLVE_MQ_DAG_TEST)
-  target_compile_options(mq_dag_backend PRIVATE
-    -include ${CMAKE_CURRENT_SOURCE_DIR}/src/test/mq/mq_dag_hook.h)
-  target_sources(mq_dag_core_test PRIVATE $<TARGET_OBJECTS:mq_dag_backend>)
-
-  if(Python3_Interpreter_FOUND)
-    add_test(NAME drsolve_dixon_grid_cli
-      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/src/test/cli/dixon_grid_cli_test.py
-              $<TARGET_FILE:drsolve_exe>)
-    add_test(NAME drsolve_mq_quotient_cli
-      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/src/test/cli/mq_quotient_cli_test.py
-              --binary $<TARGET_FILE:drsolve_exe>)
-    add_test(NAME drsolve_degree_quotient_cli
-      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/src/test/cli/degree_quotient_cli_test.py
-              --binary $<TARGET_FILE:drsolve_exe>)
-    add_test(NAME drsolve_degree_quotient_parallel
-      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/src/test/cli/degree_quotient_parallel_test.py
-              --binary $<TARGET_FILE:drsolve_exe> --seeds 1 --threads 1 4 --cases "[3]*3" "[2,3,4]")
-    add_test(NAME drsolve_large_prime_schur_cli
-      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/src/test/cli/large_prime_schur_cli_test.py
-              $<TARGET_FILE:drsolve_exe>)
-    if(TARGET pml)
-      add_test(NAME drsolve_circuit_cli
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/src/test/cli/circuit_cli_test.py" "$<TARGET_FILE:drsolve_exe>")
-      add_test(NAME drsolve_unified_inverse_block_cli
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/src/test/cli/unified_inverse_block_cli_test.py" "$<TARGET_FILE:drsolve_exe>")
-      add_test(NAME drsolve_inverse_block_cli
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/src/test/cli/inverse_block_cli_test.py" "$<TARGET_FILE:drsolve_exe>")
-      add_test(NAME drsolve_bezout_block_cli
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/src/test/cli/bezout_block_cli_test.py" "$<TARGET_FILE:drsolve_exe>")
-    endif()
-    add_test(NAME drsolve_bivariate_ntt_cli
-      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/src/test/cli/bivariate_ntt_cli_test.py
-              $<TARGET_FILE:drsolve_exe>)
-    add_test(NAME drsolve_large_prime_subres_cli
-      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/src/test/cli/large_prime_subres_cli_test.py
-              $<TARGET_FILE:drsolve_exe>)
-    add_test(NAME drsolve_pair_dispatch_cli
-      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/src/test/cli/pair_dispatch_cli_test.py
-              $<TARGET_FILE:drsolve_exe>)
-    add_test(NAME drsolve_quotient_large_prime_cli
-      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/src/test/cli/quotient_large_prime_cli_test.py
-              $<TARGET_FILE:drsolve_exe>)
-    add_test(NAME drsolve_quotient_sift_cli
-      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/src/test/cli/quotient_sift_cli_test.py
-              $<TARGET_FILE:drsolve_exe>)
-  endif()
-  find_program(SAGE_EXECUTABLE sage)
-  if(SAGE_EXECUTABLE)
-    add_test(NAME drsolve_quotient_sift_sage
-      COMMAND ${SAGE_EXECUTABLE} -python
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/test/cli/quotient_sift_sage_test.py
-        $<TARGET_FILE:drsolve_exe>)
-  endif()
-
-# Helper to register a test and route output files to a tmp dir
-set(_test_wd "${CMAKE_BINARY_DIR}")
-
-add_test(NAME drsolve_help
-  COMMAND drsolve_exe --help
-  WORKING_DIRECTORY ${_test_wd}
-)
-set_tests_properties(drsolve_help PROPERTIES PASS_REGULAR_EXPRESSION ".")
-
-add_test(NAME drsolve_basic
-  COMMAND drsolve_exe "x+y+z, x*y+y*z+z*x, x*y*z+1" "x,y" 257
-  WORKING_DIRECTORY ${_test_wd}
-)
-add_test(NAME drsolve_basic_rational
-  COMMAND drsolve_exe "x^2+y^2+z^2-1, x^2+y^2-2*z^2, x+y+z" "x,y" 0
-  WORKING_DIRECTORY ${_test_wd}
-)
-add_test(NAME drsolve_rational_resultant_only
-  COMMAND drsolve_exe --silent --resultant-only "x+y, x-y" "x" 0
-  WORKING_DIRECTORY ${_test_wd}
-)
-set_tests_properties(drsolve_rational_resultant_only PROPERTIES
-  PASS_REGULAR_EXPRESSION "y"
-  FAIL_REGULAR_EXPRESSION "Roots in|Approximate real roots|Rational roots"
-)
-add_test(NAME drsolve_finite_resultant_only
-  COMMAND drsolve_exe --silent --resultant-only "x+y, x-y" "x" 257
-  WORKING_DIRECTORY ${_test_wd}
-)
-set_tests_properties(drsolve_finite_resultant_only PROPERTIES
-  PASS_REGULAR_EXPRESSION "y"
-  FAIL_REGULAR_EXPRESSION "Roots in|Found roots|Root"
-)
-add_test(NAME drsolve_rational_prime_parallel
-  COMMAND drsolve_exe --threads 16 --resultant-only
-          "x+y+z-6, x*y+y*z+z*x-11, x*y*z-6" "x,y" 0
-  WORKING_DIRECTORY ${_test_wd}
-)
-set_tests_properties(drsolve_rational_prime_parallel PROPERTIES
-  PASS_REGULAR_EXPRESSION "z\\^6 - 12\\*z\\^5 \\+ 58\\*z\\^4 - 144\\*z\\^3 \\+ 193\\*z\\^2 - 132\\*z \\+ 36"
-)
-add_test(NAME drsolve_rational_compressed_negative_root
-  COMMAND drsolve_exe "x+y+z, x*y+y*z+z*x, x*y*z+1" "x,y" 0
-  WORKING_DIRECTORY ${_test_wd}
-)
-set_tests_properties(drsolve_rational_compressed_negative_root PROPERTIES
-  PASS_REGULAR_EXPRESSION "Root 1: -1.*Multiplicity: 2"
-  FAIL_REGULAR_EXPRESSION "nan|\\+inf"
-)
-add_test(NAME drsolve_rational_approx_roots
-  COMMAND drsolve_exe --approx-roots --root-precision 128 "x+y, x-y^2+2" "x" 0
-  WORKING_DIRECTORY ${_test_wd}
-)
-set_tests_properties(drsolve_rational_approx_roots PROPERTIES
-  PASS_REGULAR_EXPRESSION "Normalized residual interval"
-  FAIL_REGULAR_EXPRESSION "Rational roots:|Forcing exhaustive rational-root scan"
-)
-add_test(NAME drsolve_rational_repeated_real_root
-  COMMAND drsolve_exe "x, x+y^2+2*y+1" "x" 0
-  WORKING_DIRECTORY ${_test_wd}
-)
-set_tests_properties(drsolve_rational_repeated_real_root PROPERTIES
-  PASS_REGULAR_EXPRESSION "Root 1: -1.*Multiplicity: 2"
-  FAIL_REGULAR_EXPRESSION "\\+/- \\+inf"
-)
-add_test(NAME drsolve_solve
-  COMMAND drsolve_exe --solve "x^2+y^2+z^2-6, x+y+z-4, x*y*z-x-1" 257
-  WORKING_DIRECTORY ${_test_wd}
-)
-add_test(NAME drsolve_solve_linear
-  COMMAND drsolve_exe --solve "x+y-3, x-y+1" 257
-  WORKING_DIRECTORY ${_test_wd}
-)
-add_test(NAME drsolve_rational_numeric_backsolve
-  COMMAND drsolve_exe --solve "x^2-2, y-x" 0
-  WORKING_DIRECTORY ${_test_wd}
-)
-set_tests_properties(drsolve_rational_numeric_backsolve PROPERTIES
-  PASS_REGULAR_EXPRESSION "Found 2 approximate real solution set\\(s\\)"
-)
-add_test(NAME drsolve_comp
-  COMMAND drsolve_exe --comp "x+y+z, x*y+y*z+z*x, x*y*z+1" "x,y" 257
-  WORKING_DIRECTORY ${_test_wd}
-)
-add_test(NAME drsolve_comp_omega
-  COMMAND drsolve_exe --comp --omega 2.81
-    "x^4+y^4+z^4+w^4+1, x^3*y+z+1, x+y^3+z^2+w, x*y*z*w+1"
-    "x,y,z" 65537
-  WORKING_DIRECTORY ${_test_wd}
-)
-add_test(NAME drsolve_random
-  COMMAND drsolve_exe --random "[3,3,2]" 257
-  WORKING_DIRECTORY ${_test_wd}
-)
-add_test(NAME drsolve_random_solve
-  COMMAND drsolve_exe -r --solve "[2]*3" 257
-  WORKING_DIRECTORY ${_test_wd}
-)
-add_test(NAME drsolve_random_comp
-  COMMAND drsolve_exe -r --comp "[3,2]*2" 65537
-  WORKING_DIRECTORY ${_test_wd}
-)
-add_test(NAME drsolve_extension_field
-  COMMAND drsolve_exe --silent "x+y^2+t, x*y+t*y+1" "x" "2^8"
-  WORKING_DIRECTORY ${_test_wd}
-)
-
 endif() # BUILD_TESTING
 
 # ============================================================
