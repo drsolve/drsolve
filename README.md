@@ -75,8 +75,8 @@ Example:
 ```
 - Writes solutions to `out/solution_YYYYMMDD_HHMMSS.dr`
 
-Use `--solver flag` to find one verified root of an eligible square quadratic system over a machine-word prime field.
-See the [flag solver options](doc/usage.md#solving-systems) for the prefix conditions and orbit budget.
+Use `--solver flag` or `--solver split` to find one verified root (or certify absence) for square quadratic systems over machine-word prime fields (`--solver split` also supports binary extension fields `2^k` for `2 <= k <= 12`).
+See the [solver options](doc/usage.md#solving-systems) for eligibility, prefix conditions, and orbit budgets.
 
 ### FILE FORMAT
 #### File input/output

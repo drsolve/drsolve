@@ -4,6 +4,7 @@
 
 ## Contents
 
+- [0.6.5](#v065)
 - [0.6.4](#v064)
 - [0.6.3](#v063)
 - [0.6.2](#v062)
@@ -14,6 +15,12 @@
 - [0.3.x](#v03)
 - [0.2.x](#v02)
 - [0.1.x and 0.0.x](#early)
+
+<a id="v065"></a>
+## 0.6.5
+
+- Add `--solver flag`, an adaptive coordinate-flag MQ solver that finds one verified root or certifies absence for eligible square quadratic systems over machine-word prime fields.
+- Add `--solver split`, a low-space projective split-homotopy MQ solver for square quadratic systems over machine-word prime fields and binary extension fields `2^k` (`2 <= k <= 12`), with runtime `x86_64` SIMD dispatch.
 
 <a id="v064"></a>
 ## 0.6.4

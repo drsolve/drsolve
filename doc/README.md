@@ -1,6 +1,6 @@
-# DRSolve 0.6.3 Documentation
+# DRSolve 0.6.5 Documentation
 
-DRSolve is a C tool for polynomial elimination and system solving over the rationals, prime fields, and extension fields, built on FLINT and PML. This manual covers version 0.6.3, its main algorithms, and their practical scope.
+DRSolve is a C tool for polynomial elimination and system solving over the rationals, prime fields, and extension fields, built on FLINT and PML. This manual covers version 0.6.5, its main algorithms, and their practical scope.
 
 ## Contents
 
@@ -12,7 +12,7 @@ DRSolve is a C tool for polynomial elimination and system solving over the ratio
 | [Algorithms](algorithms.md) | Dixon stages, MQ optimizations, Schur compression, quotient algebras |
 | [Interfaces and troubleshooting](interfaces.md) | SageMath, C integration, common questions |
 | [References](references.md) | Papers, method attribution, dependencies |
-| [Changelog](changelog.md) | Version 0.6.3 and earlier releases |
+| [Changelog](changelog.md) | Version 0.6.5 and earlier releases |
 
 ## Quick start
 
